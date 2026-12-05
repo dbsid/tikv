@@ -133,7 +133,10 @@ pub(crate) fn is_common_handle_point_range<F: KvFormat>(
         let Ok((encoded, rest)) = datum::split_datum(rem, false) else {
             return false;
         };
-        if flag == datum::DECIMAL_FLAG && (encoded.len() < 3 || encoded[1] == 0) {
+        // MySQL/TiDB DECIMAL(M, D) enforces 1 <= M <= 65 and D <= 30.
+        if flag == datum::DECIMAL_FLAG
+            && (encoded.len() < 3 || encoded[1] == 0 || encoded[1] > 65 || encoded[2] > 30)
+        {
             return false;
         }
         if flag == datum::BYTES_FLAG {
@@ -461,6 +464,22 @@ mod tests {
         assert!(wide_dec_key.len() - table::PREFIX_LEN >= 9);
         let wide_dec_range = make_point_range(wide_dec_key);
         assert!(is_common_handle_point_range::<ApiV1>(&wide_dec_range, 1));
+
+        // Crafted malformed DECIMAL_FLAG with precision > 65 or frac > 30 must return false.
+        let mut bad_dec_prec = vec![datum::DECIMAL_FLAG, 255, 255];
+        bad_dec_prec.resize(3 + 114, 0xFF);
+        let bad_dec_prec_range = make_point_range(table::encode_common_handle(42, &bad_dec_prec));
+        assert!(!is_common_handle_point_range::<ApiV1>(
+            &bad_dec_prec_range,
+            1
+        ));
+        let mut bad_dec_frac = vec![datum::DECIMAL_FLAG, 40, 31];
+        bad_dec_frac.resize(3 + 18, 0x80);
+        let bad_dec_frac_range = make_point_range(table::encode_common_handle(42, &bad_dec_frac));
+        assert!(!is_common_handle_point_range::<ApiV1>(
+            &bad_dec_frac_range,
+            1
+        ));
 
         // BYTES_FLAG ending with 0xFF marker (e.g., crafted/LowExclude) must return false.
         let mut ff_bytes_key = full_bytes_key.clone();
