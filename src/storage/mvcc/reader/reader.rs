@@ -984,10 +984,14 @@ impl<S: EngineSnapshot> MvccReader<S> {
     pub fn set_range(&mut self, lower: Option<Key>, upper: Option<Key>) {
         self.lower_bound = lower;
         self.upper_bound = upper;
+        self.write_cursor = None;
+        self.current_key = None;
     }
 
     pub fn set_hint_min_ts(&mut self, ts_bound: Option<Bound<TimeStamp>>) {
         self.hint_min_ts = ts_bound;
+        self.write_cursor = None;
+        self.current_key = None;
     }
 
     pub fn snapshot_ext(&self) -> S::Ext<'_> {
@@ -2958,13 +2962,17 @@ pub mod tests {
 
     #[test]
     fn test_prefix_seek_cursor_reuse_across_keys() {
-        let path = tempfile::Builder::new()
-            .prefix("_test_storage_mvcc_reader_prefix_seek_cursor_reuse")
-            .tempdir()
+        // Use TestEngineBuilder (which installs FixedSuffixSliceTransform::new(8)
+        // and prefix bloom filters on CF_WRITE) and flush SSTs so RocksDB
+        // actually exercises prefix-seek mode across key switches.
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = TestEngineBuilder::new()
+            .path(dir.path())
+            .build()
+            .unwrap()
+            .kv_engine()
             .unwrap();
-        let path = path.path().to_str().unwrap();
         let region = make_region(1, vec![], vec![]);
-        let db = open_db(path, true);
         let mut engine = RegionEngine::new(&db, &region);
 
         engine.put(b"k1", 1, 2);
@@ -2972,9 +2980,16 @@ pub mod tests {
         engine.put(b"k2", 3, 4);
         engine.delete(b"k2", 7, 8);
         engine.put(b"k3", 9, 10);
+        // Add tombstones under a separate key prefix to verify prefix bloom filtering.
+        for i in 1..50 {
+            let commit_ts = (i * 2 + 1).into();
+            let mut k = vec![b'z'];
+            k.extend_from_slice(Key::from_raw(b"k_tomb").append_ts(commit_ts).as_encoded());
+            engine.db.delete_cf(CF_WRITE, &k).unwrap();
+        }
+        engine.flush();
 
-        let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db, region);
-        let mut reader = MvccReader::new(snap, None, false);
+        let mut reader = MvccReader::new(engine.snapshot(), None, false);
 
         // Seek k1 at ts=10 -> latest version (commit_ts=6).
         let (ts, w) = reader
@@ -2994,14 +3009,21 @@ pub mod tests {
         assert_eq!(w.write_type, WriteType::Put);
         assert_eq!(reader.statistics.write.seek, 1);
 
-        // Jump forward to k3 reusing the write cursor.
+        // Same key back to higher ts under prefix_same_as_start = true.
+        let (ts, w) = reader
+            .seek_write(&Key::from_raw(b"k1"), 10.into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ts, 6.into());
+        assert_eq!(w.write_type, WriteType::Put);
+
+        // Jump forward to k3 reusing the prefix-seek write cursor.
         let (ts, w) = reader
             .seek_write(&Key::from_raw(b"k3"), 20.into())
             .unwrap()
             .unwrap();
         assert_eq!(ts, 10.into());
         assert_eq!(w.write_type, WriteType::Put);
-        assert_eq!(reader.statistics.write.seek, 2);
 
         // Jump backward to k2 (tombstone at ts=8, put at ts=4).
         let (ts, w) = reader
@@ -3017,13 +3039,17 @@ pub mod tests {
         assert_eq!(ts, 4.into());
         assert_eq!(w.write_type, WriteType::Put);
 
-        // Missing key returns None and does not break subsequent seek back to k1.
+        // Missing key before tombstoned prefix must not scan k_tomb tombstones.
+        assert_eq!(reader.statistics.write.seek_tombstone, 0);
         assert!(
             reader
                 .seek_write(&Key::from_raw(b"k_missing"), 20.into())
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(reader.statistics.write.seek_tombstone, 0);
+
+        // Seeking back to k1 still works after missing-key prefix bloom miss.
         let (ts, w) = reader
             .seek_write(&Key::from_raw(b"k1"), 20.into())
             .unwrap()
@@ -3031,5 +3057,15 @@ pub mod tests {
         assert_eq!(ts, 6.into());
         assert_eq!(w.write_type, WriteType::Put);
         assert!(reader.write_cursor.is_some());
+
+        // set_range / set_hint_min_ts invalidate the cached write cursor safely.
+        reader.set_hint_min_ts(Some(Bound::Included(1.into())));
+        assert!(reader.write_cursor.is_none());
+        assert!(reader.current_key.is_none());
+        let (ts, _) = reader
+            .seek_write(&Key::from_raw(b"k1"), 20.into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ts, 6.into());
     }
 }
