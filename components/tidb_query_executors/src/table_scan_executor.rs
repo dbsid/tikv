@@ -101,6 +101,12 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
 
         let load_commit_ts = column_id_index.contains_key(&EXTRA_COMMIT_TS_COL_ID);
         let no_common_handle = primary_column_ids.is_empty();
+        let common_handle_point_cols =
+            if !no_common_handle && !is_key_only && primary_prefix_column_ids.is_empty() {
+                primary_column_ids.len()
+            } else {
+                0
+            };
         let imp = TableScanExecutorImpl {
             context: EvalContext::new(config),
             schema,
@@ -118,6 +124,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             is_backward,
             is_key_only,
             accept_point_range: no_common_handle,
+            accept_common_handle_point_cols: common_handle_point_cols,
             is_scanned_range_aware,
             load_commit_ts,
         })?;
@@ -1951,5 +1958,89 @@ mod tests {
                 ..Default::default()
             },
         ])
+    }
+
+    #[test]
+    fn test_common_handle_point_lookup_path() {
+        const TABLE_ID: i64 = 42;
+        let mut c1 = ColumnInfo::default();
+        c1.set_column_id(1);
+        c1.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        let mut c2 = ColumnInfo::default();
+        c2.set_column_id(2);
+        c2.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        let mut c3 = ColumnInfo::default();
+        c3.set_column_id(3);
+        c3.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+
+        let columns_info = vec![c1, c2, c3];
+        let mut ctx = EvalContext::default();
+        let mut make_row = |k1: i64, k2: i64, v: i64| -> (Vec<u8>, Vec<u8>) {
+            let handle = datum::encode_key(&mut ctx, &[Datum::I64(k1), Datum::I64(k2)]).unwrap();
+            let key = table::encode_common_handle(TABLE_ID, &handle);
+            let val = table::encode_row(&mut ctx, vec![Datum::I64(v)], &[3]).unwrap();
+            (key, val)
+        };
+        let (k1, v1) = make_row(1, 10, 100);
+        let (k2, v2) = make_row(2, 20, 200);
+        let (k_miss, _) = make_row(3, 30, 300);
+
+        let point_range = |k: &[u8]| -> KeyRange {
+            let mut r = KeyRange::default();
+            r.set_start(k.to_vec());
+            let mut end = k.to_vec();
+            for b in end.iter_mut().rev() {
+                if *b < 0xff {
+                    *b += 1;
+                    break;
+                }
+                *b = 0;
+            }
+            r.set_end(end);
+            r
+        };
+
+        let store = FixtureStorage::new(
+            vec![(k1.clone(), Ok(v1)), (k2.clone(), Ok(v2))]
+                .into_iter()
+                .collect(),
+        );
+        let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+            store,
+            Arc::new(EvalConfig::default()),
+            columns_info,
+            vec![point_range(&k1), point_range(&k_miss), point_range(&k2)],
+            vec![1, 2],
+            false,
+            false,
+            vec![],
+        )
+        .unwrap();
+
+        let mut result = block_on(executor.next_batch(10));
+        assert!(result.is_drained.unwrap().stop());
+        assert_eq!(result.logical_rows.len(), 2);
+        let schema = vec![
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+            FieldTypeTp::LongLong.into(),
+        ];
+        for (idx, ft) in schema.iter().enumerate() {
+            result.physical_columns[idx]
+                .ensure_all_decoded_for_test(&mut ctx, ft)
+                .unwrap();
+        }
+        assert_eq!(
+            result.physical_columns[0].decoded().to_int_vec(),
+            &[Some(1), Some(2)]
+        );
+        assert_eq!(
+            result.physical_columns[1].decoded().to_int_vec(),
+            &[Some(10), Some(20)]
+        );
+        assert_eq!(
+            result.physical_columns[2].decoded().to_int_vec(),
+            &[Some(100), Some(200)]
+        );
     }
 }
