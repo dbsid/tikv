@@ -149,11 +149,12 @@ fn load_config(matches: &ArgMatches<'_>) -> Result<TikvConfig, String> {
     config.logger_compatible_adjust();
     // Embedded TiKV serves high-concurrency synchronous in-thread reads across
     // all Go worker threads; 512 shards (32 MiB/shard at 16 GiB) eliminates
-    // LRUCacheShard mutex contention with zero extra memory when using the
-    // default shard count.
+    // LRUCacheShard mutex contention with zero extra memory. Always set
+    // min_shard_size in embedded mode so restarts from persisted last_tikv.toml
+    // (num-shard-bits = 9) or explicit >6 shard configs are not clamped down.
+    config.storage.block_cache.min_shard_size = Some(16 * 1024 * 1024);
     if config.storage.block_cache.num_shard_bits == 6 {
         config.storage.block_cache.num_shard_bits = 9;
-        config.storage.block_cache.min_shard_size = Some(16 * 1024 * 1024);
     }
     config
         .storage
@@ -281,6 +282,15 @@ fn into_raw(buf: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
     }
 }
 
+/// Compiled C ABI version. Checked by embedders via [`tikv_embed_abi_version`].
+pub const TIKV_EMBED_ABI_VERSION: u32 = 2;
+
+/// Returns the compiled C ABI version (`TIKV_EMBED_ABI_VERSION`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tikv_embed_abi_version() -> u32 {
+    TIKV_EMBED_ABI_VERSION
+}
+
 /// Completion callback of [`tikv_embed_submit`] for requests that did not
 /// finish within the synchronous wait: `token` identifies the request, `code`
 /// is `TIKV_EMBED_OK` (`resp` holds an encoded
@@ -288,8 +298,9 @@ fn into_raw(buf: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
 /// UTF-8 error message). `resp` is borrowed only for the duration of the
 /// callback and freed by `tikv-embed` after the callback returns; the callee
 /// must copy any bytes it needs and must not pass `resp` to [`tikv_embed_free`].
-/// It runs on a TiKV thread and must not block.
-pub type DoneFn = extern "C" fn(token: u64, code: i32, resp: *mut u8, resp_len: usize);
+/// It runs on a TiKV thread (or synchronously on the calling thread when
+/// `wait_us == 0` and the future resolves on its first poll) and must not block.
+pub type DoneFn = extern "C" fn(token: u64, code: i32, resp: *const u8, resp_len: usize);
 
 /// [`tikv_embed_submit`] returned before the response; the callback follows.
 pub const TIKV_EMBED_PENDING: i32 = 7;
@@ -322,6 +333,7 @@ pub struct TikvEmbedCtx {
     pub priority: i32,
     pub isolation_level: i32,
     pub api_version: i32,
+    pub request_origin: i32,
     pub busy_threshold_ms: u32,
     pub not_fill_cache: u8,
     pub sync_log: u8,
@@ -419,6 +431,7 @@ unsafe fn to_fast_context<'a>(
         priority: c.priority,
         isolation_level: c.isolation_level,
         api_version: c.api_version,
+        request_origin: c.request_origin,
         busy_threshold_ms: c.busy_threshold_ms,
         not_fill_cache: c.not_fill_cache != 0,
         sync_log: c.sync_log != 0,
@@ -432,18 +445,18 @@ unsafe fn to_fast_context<'a>(
 
 static DONE: OnceLock<DoneFn> = OnceLock::new();
 
-/// Installs the completion callback for [`tikv_embed_submit`]. Only the first
-/// call has an effect.
+/// Installs the v2 borrowed-buffer completion callback for
+/// [`tikv_embed_submit`]. Only the first call has an effect.
 #[unsafe(no_mangle)]
-pub extern "C" fn tikv_embed_set_done(done: DoneFn) {
+pub extern "C" fn tikv_embed_set_done_v2(done: DoneFn) {
     let _ = DONE.set(done);
 }
 
-fn complete(done: DoneFn, token: u64, code: i32, mut buf: Vec<u8>) {
+fn complete(done: DoneFn, token: u64, code: i32, buf: Vec<u8>) {
     let ptr = if buf.is_empty() {
-        std::ptr::null_mut()
+        std::ptr::null()
     } else {
-        buf.as_mut_ptr()
+        buf.as_ptr()
     };
     done(token, code, ptr, buf.len());
 }
@@ -1121,6 +1134,15 @@ pub unsafe extern "C" fn tikv_embed_pessimistic_lock_batch_sync(
             None => TIKV_EMBED_WOULD_BLOCK,
             Some(Ok(resp)) => {
                 let Ok(res_cnt) = u32::try_from(resp.results.len()) else {
+                    unsafe {
+                        write_value_out(
+                            b"pessimistic lock batch result count overflow".to_vec(),
+                            out_buf,
+                            out_cap,
+                            out_len,
+                            heap_out,
+                        );
+                    }
                     return TIKV_EMBED_ERROR;
                 };
                 let mut total_bytes = 4usize;
@@ -1133,10 +1155,28 @@ pub unsafe extern "C" fn tikv_embed_pessimistic_lock_batch_sync(
                         _ => 0,
                     };
                     if u32::try_from(vlen).is_err() {
+                        unsafe {
+                            write_value_out(
+                                b"pessimistic lock batch value length overflow".to_vec(),
+                                out_buf,
+                                out_cap,
+                                out_len,
+                                heap_out,
+                            );
+                        }
                         return TIKV_EMBED_ERROR;
                     }
                     let Some(next) = total_bytes.checked_add(14).and_then(|n| n.checked_add(vlen))
                     else {
+                        unsafe {
+                            write_value_out(
+                                b"pessimistic lock batch frame size overflow".to_vec(),
+                                out_buf,
+                                out_cap,
+                                out_len,
+                                heap_out,
+                            );
+                        }
                         return TIKV_EMBED_ERROR;
                     };
                     total_bytes = next;
@@ -1842,7 +1882,7 @@ mod tests {
     static DONE_CALLS: Mutex<Vec<(u64, i32, Vec<u8>)>> = Mutex::new(Vec::new());
     static DONE_CV: Condvar = Condvar::new();
 
-    extern "C" fn record(token: u64, code: i32, resp: *mut u8, len: usize) {
+    extern "C" fn record(token: u64, code: i32, resp: *const u8, len: usize) {
         // SAFETY: `resp` is borrowed from `complete` for the duration of this call.
         let data = if resp.is_null() || len == 0 {
             Vec::new()
@@ -1879,9 +1919,10 @@ mod tests {
             }
             (rc, data)
         };
+        assert_eq!(tikv_embed_abi_version(), TIKV_EMBED_ABI_VERSION);
         // No callback installed yet: not accepted.
         assert_eq!(submit(&req, 1, 0).0, TIKV_EMBED_UNAVAILABLE);
-        tikv_embed_set_done(record);
+        tikv_embed_set_done_v2(record);
         // Not ready: not accepted.
         assert_eq!(submit(&req, 2, 0).0, TIKV_EMBED_UNAVAILABLE);
 
@@ -2035,6 +2076,7 @@ mod tests {
                 priority: 0,
                 isolation_level: 0,
                 api_version: 0,
+                request_origin: 1,
                 busy_threshold_ms: 0,
                 not_fill_cache: 0,
                 sync_log: 0,
@@ -2584,6 +2626,72 @@ mod tests {
                 )
             };
             assert_eq!(rc, TIKV_EMBED_WOULD_BLOCK);
+
+            // Coprocessor heap overflow ("big") and null out_buf with out_cap > 0.
+            let rc = unsafe {
+                tikv_embed_cop_sync(
+                    &c_ctx,
+                    src.as_ptr(),
+                    src.len(),
+                    rg.as_ptr(),
+                    rg.len(),
+                    103,
+                    b"big".as_ptr(),
+                    3,
+                    ranges.as_ptr(),
+                    ranges.len(),
+                    2,
+                    100,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    64,
+                    &mut out_len,
+                    &mut heap_out,
+                    &mut meta,
+                )
+            };
+            assert_eq!(rc, TIKV_EMBED_OK);
+            assert!(!heap_out.is_null());
+            assert_eq!(out_len, 256);
+            unsafe { tikv_embed_free(heap_out, out_len) };
+            heap_out = std::ptr::null_mut();
+
+            // Trailing garbage in packed ranges_buf must return TIKV_EMBED_BAD_REQUEST.
+            let mut bad_ranges = ranges.clone();
+            bad_ranges.push(0x99);
+            assert_eq!(
+                unsafe {
+                    tikv_embed_cop_sync(
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        103,
+                        b"dag".as_ptr(),
+                        3,
+                        bad_ranges.as_ptr(),
+                        bad_ranges.len(),
+                        2,
+                        100,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_BAD_REQUEST
+            );
         }
 
         // Echo reports no health feedback.

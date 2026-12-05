@@ -346,7 +346,10 @@ impl Default for BlockCacheConfig {
 
 impl BlockCacheConfig {
     fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let min_shard_size = self.min_shard_size.unwrap_or(MIN_BLOCK_CACHE_SHARD_SIZE);
+        let min_shard_size = self
+            .min_shard_size
+            .filter(|&s| s > 0)
+            .unwrap_or(MIN_BLOCK_CACHE_SHARD_SIZE);
         let max_shard_count = capacity / min_shard_size;
         if max_shard_count < (2 << self.num_shard_bits) {
             max((max_shard_count as f64).log2() as i32, 1)
@@ -650,6 +653,12 @@ mod tests {
         assert_eq!(
             embedded.adjust_shard_bits(ReadableSize::gb(16).0 as usize),
             9
+        );
+        // Zero override must fall back safely without dividing by zero.
+        embedded.min_shard_size = Some(0);
+        assert_eq!(
+            embedded.adjust_shard_bits(ReadableSize::gb(16).0 as usize),
+            7
         );
     }
 }

@@ -49,6 +49,7 @@ pub struct FastContext<'a> {
     pub priority: i32,
     pub isolation_level: i32,
     pub api_version: i32,
+    pub request_origin: i32,
     pub busy_threshold_ms: u32,
     pub not_fill_cache: bool,
     pub sync_log: bool,

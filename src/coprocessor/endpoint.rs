@@ -1046,6 +1046,8 @@ impl<E: Engine> Endpoint<E> {
         engine: &mut E,
         mut req: coppb::Request,
     ) -> Option<coppb::Response> {
+        ::tracker::clear_tls_tracker_token();
+        tikv_util::defer!(::tracker::clear_tls_tracker_token());
         if req.get_tp() != REQ_TYPE_DAG
             || !req.get_tasks().is_empty()
             || req.get_ranges().len() > 512
@@ -1086,10 +1088,7 @@ impl<E: Engine> Endpoint<E> {
                 ctx.get_request_source(),
                 rc_ctx.get_override_priority(),
             ) {
-                if !matches!(
-                    rm.admission_decision(true, &limiter),
-                    resource_control::AdmissionDecision::Allow
-                ) {
+                if !rm.can_admit_sync(true, &limiter) {
                     return None;
                 }
             }
@@ -1331,8 +1330,13 @@ impl<E: Engine> Endpoint<E> {
         context: kvrpcpb::Context,
         req: &crate::server::local::FastCopRequest<'_>,
     ) -> Option<crate::server::local::FastCopResponse> {
+        ::tracker::clear_tls_tracker_token();
+        tikv_util::defer!(::tracker::clear_tls_tracker_token());
         if req.tp != REQ_TYPE_DAG
             || req.ranges.len() > 512
+            || req.paging_size > 0
+            || req.paging_size_bytes > 0
+            || req.max_keys_read > 0
             || !self.quota_limiter.is_foreground_unlimited()
             || self.memory_quota.in_use() >= self.memory_quota.capacity()
         {
@@ -1372,10 +1376,7 @@ impl<E: Engine> Endpoint<E> {
                 context.get_request_source(),
                 rc_ctx.get_override_priority(),
             ) {
-                if !matches!(
-                    rm.admission_decision(true, &limiter),
-                    resource_control::AdmissionDecision::Allow
-                ) {
+                if !rm.can_admit_sync(true, &limiter) {
                     return None;
                 }
             }

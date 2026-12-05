@@ -12,6 +12,13 @@
 extern "C" {
 #endif
 
+#define TIKV_EMBED_ABI_VERSION 2
+
+// Returns the compiled C ABI version (TIKV_EMBED_ABI_VERSION). Callers should
+// assert this matches their headers before registering callbacks or issuing
+// synchronous FFI calls.
+uint32_t tikv_embed_abi_version(void);
+
 #define TIKV_EMBED_OK 0
 #define TIKV_EMBED_UNAVAILABLE 1
 #define TIKV_EMBED_BAD_REQUEST 2
@@ -66,6 +73,7 @@ typedef struct {
   int32_t priority;
   int32_t isolation_level;
   int32_t api_version;
+  int32_t request_origin;
   uint32_t busy_threshold_ms;
   uint8_t not_fill_cache;
   uint8_t sync_log;
@@ -102,12 +110,14 @@ typedef struct {
 // error message). resp is borrowed for the duration of the callback and freed
 // by tikv-embed once the callback returns; the callee must copy any bytes it
 // needs and must NOT call tikv_embed_free on resp. It runs on a TiKV thread
-// and must not block.
-typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code, uint8_t *resp,
-                                   size_t resp_len);
+// (or synchronously on the calling thread when wait_us == 0 and the request
+// future completes immediately on its first poll) and must not block.
+typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code,
+                                   const uint8_t *resp, size_t resp_len);
 
-// Installs the completion callback. Only the first call has an effect.
-void tikv_embed_set_done(tikv_embed_done_fn done);
+// Installs the v2 borrowed-buffer completion callback. Only the first call has
+// an effect.
+void tikv_embed_set_done_v2(tikv_embed_done_fn done);
 
 // Tries to execute an encoded tikvpb.BatchCommandsRequest.Request
 // synchronously on the calling thread without touching TiKV worker pools.

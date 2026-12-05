@@ -1399,6 +1399,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             &tx,
             &self.resource_manager,
         );
+        // `handle_batch_commands_request` may leave the newly spawned async
+        // task's TrackerToken in thread-local storage on the calling Go thread.
+        tracker::clear_tls_tracker_token();
         // Only the spawned request task holds a sender now, so the receiver
         // ends if the task finishes without a response.
         drop(tx);
@@ -1444,11 +1447,26 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }
             Ok(())
         };
+        // Distributed tracing (`trace_id`) and active TopSQL reporting
+        // (`resource_group_tag` when resource_metering has an active data sink)
+        // require the async path's tracker/metering wrappers. TiDB attaches
+        // `resource_group_tag` and `source_stmt` to every SQL RPC even when
+        // TopSQL is disabled; fast synchronous reads/locks do not consume them,
+        // and blocking lock waits or slow/deadline Coprocessor calls fall back
+        // to the async path with the full Context intact.
+        let can_sync_pb_ctx = |ctx: &Context| -> bool {
+            ctx.get_trace_id().is_empty()
+                && (ctx.get_resource_group_tag().is_empty()
+                    || !resource_metering::has_active_data_sinks())
+        };
 
         match req.cmd {
             Some(ReqCmd::Get(mut req)) => {
                 if let Err(e) = check_cluster_id(req.get_context()) {
                     return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
                 }
                 let penalty_info = self.resource_manager.as_ref().map(|_| {
                     (
@@ -1518,6 +1536,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             Some(ReqCmd::BatchGet(mut req)) => {
                 if let Err(e) = check_cluster_id(req.get_context()) {
                     return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
                 }
                 let penalty_info = self.resource_manager.as_ref().map(|_| {
                     (
@@ -1591,6 +1612,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             Some(ReqCmd::PessimisticLock(req)) => {
                 if let Err(e) = check_cluster_id(req.get_context()) {
                     return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
                 }
                 let penalty_info = self.resource_manager.as_ref().map(|_| {
                     (
@@ -1671,6 +1695,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             Some(ReqCmd::Coprocessor(req)) => {
                 if let Err(e) = check_cluster_id(req.get_context()) {
                     return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
                 }
                 let penalty_info = self.resource_manager.as_ref().map(|_| {
                     (
@@ -2120,8 +2147,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
 }
 
 fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Context> {
+    if resource_metering::has_active_data_sinks() {
+        return None;
+    }
     use kvproto::{
-        kvrpcpb::{ApiVersion, CommandPri, IsolationLevel},
+        kvrpcpb::{ApiVersion, CommandPri, IsolationLevel, RequestOrigin},
         metapb::{Peer, PeerRole, RegionEpoch},
     };
     use protobuf::ProtobufEnum;
@@ -2144,6 +2174,9 @@ fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Co
     ctx.set_priority(CommandPri::from_i32(c.priority)?);
     ctx.set_isolation_level(IsolationLevel::from_i32(c.isolation_level)?);
     ctx.set_api_version(ApiVersion::from_i32(c.api_version)?);
+    if c.request_origin != 0 {
+        ctx.set_request_origin(RequestOrigin::from_i32(c.request_origin)?);
+    }
     ctx.set_not_fill_cache(c.not_fill_cache);
     ctx.set_sync_log(c.sync_log);
     ctx.set_record_time_stat(c.record_time_stat);

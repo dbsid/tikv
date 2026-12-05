@@ -861,10 +861,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ctx.get_request_source(),
                 rc_ctx.get_override_priority(),
             ) {
-                if !matches!(
-                    rm.admission_decision(true, &limiter),
-                    resource_control::AdmissionDecision::Allow
-                ) {
+                if !rm.can_admit_sync(true, &limiter) {
                     return None;
                 }
             }
@@ -1702,10 +1699,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 ctx.get_request_source(),
                 rc_ctx.get_override_priority(),
             ) {
-                if !matches!(
-                    rm.admission_decision(true, &limiter),
-                    resource_control::AdmissionDecision::Allow
-                ) {
+                if !rm.can_admit_sync(true, &limiter) {
                     return None;
                 }
             }

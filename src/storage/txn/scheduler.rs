@@ -668,10 +668,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 &cmd.ctx.request_source,
                 rc_ctx.get_override_priority(),
             ) {
-                if !matches!(
-                    rm.admission_decision(false, &limiter),
-                    resource_control::AdmissionDecision::Allow
-                ) {
+                if !rm.can_admit_sync(false, &limiter) {
                     return None;
                 }
             }
@@ -688,6 +685,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         if !self.inner.latches.try_acquire_sync(&mut lock, cid) {
             if lock.owned_count > 0 {
                 self.release_latches(lock, cid, None);
+                tracker::clear_tls_tracker_token();
             }
             return None;
         }
@@ -700,6 +698,10 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             fn drop(&mut self) {
                 if let Some(lock) = self.lock.take() {
                     self.sched.release_latches(lock, self.cid, None);
+                    // `release_latches` may wake a queued async command via
+                    // `TxnScheduler::execute`, which sets `TLS_TRACKER_TOKEN`
+                    // on the calling OS thread; clear it before returning.
+                    tracker::clear_tls_tracker_token();
                 }
             }
         }
