@@ -171,6 +171,26 @@ impl Latches {
         Latches { slots, size }
     }
 
+    /// Tries to acquire all latches in `lock` immediately without waiting.
+    ///
+    /// Unlike [`Latches::acquire`], if any latch is already held by another
+    /// command, `who` is not enqueued into that latch's waiting queue. If
+    /// `false` is returned and `lock.owned_count > 0`, the caller must release
+    /// the partially acquired latches via [`Latches::release`].
+    pub fn try_acquire_sync(&self, lock: &mut Lock, who: u64) -> bool {
+        let mut acquired_count: usize = 0;
+        for &key_hash in &lock.required_hashes[lock.owned_count..] {
+            let mut latch = self.lock_latch(key_hash);
+            if latch.get_first_req_by_hash(key_hash).is_some() {
+                break;
+            }
+            latch.wait_for_wake(key_hash, who);
+            acquired_count += 1;
+        }
+        lock.owned_count += acquired_count;
+        lock.acquired()
+    }
+
     /// Tries to acquire the latches specified by the `lock` for command with ID
     /// `who`.
     ///

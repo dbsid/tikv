@@ -1387,18 +1387,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
     {
         let (tx, mut rx) = unbounded(WakePolicy::Immediately);
         let mut batcher = None;
-        let res = handle_batch_commands_request(
-            self.cluster_id,
-            &mut batcher,
-            &self.storage,
-            &self.copr,
-            &self.copr_v2,
-            LOCAL_PEER,
-            0,
-            req,
-            &tx,
-            &self.resource_manager,
-        );
+        let res = {
+            // `handle_batch_commands_request` may leave the newly spawned async
+            // task's TrackerToken in thread-local storage on the calling Go
+            // thread; clear it on both normal return and unwind.
+            tikv_util::defer!(tracker::clear_tls_tracker_token());
+            handle_batch_commands_request(
+                self.cluster_id,
+                &mut batcher,
+                &self.storage,
+                &self.copr,
+                &self.copr_v2,
+                LOCAL_PEER,
+                0,
+                req,
+                &tx,
+                &self.resource_manager,
+            )
+        };
         // Only the spawned request task holds a sender now, so the receiver
         // ends if the task finishes without a response.
         drop(tx);
@@ -1427,6 +1433,707 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         Box::new(self.clone())
     }
 
+    fn try_call_sync(
+        &mut self,
+        req: batch_commands_request::Request,
+    ) -> Option<Result<batch_commands_response::Response, Error>> {
+        use batch_commands_request::request::Cmd as ReqCmd;
+        use batch_commands_response::response::Cmd as RespCmd;
+
+        let check_cluster_id = |ctx: &Context| -> Result<(), Error> {
+            let req_cluster_id = ctx.get_cluster_id();
+            if req_cluster_id > 0 && req_cluster_id != self.cluster_id {
+                return Err(Error::ClusterIDMisMatch {
+                    request_id: req_cluster_id,
+                    cluster_id: self.cluster_id,
+                });
+            }
+            Ok(())
+        };
+        // Distributed tracing (`trace_id`) and active resource-metering reporting
+        // (TopSQL / PubSub sinks, including region-level network-IO collection on
+        // untagged requests) require the async path's tracker/metering wrappers.
+        // TiDB attaches `resource_group_tag` and `source_stmt` to every SQL RPC
+        // even when TopSQL is disabled; fast synchronous reads/locks do not
+        // consume them, and blocking lock waits or slow/deadline Coprocessor
+        // calls fall back to the async path with the full Context intact.
+        let can_sync_pb_ctx = |ctx: &Context| -> bool {
+            ctx.get_trace_id().is_empty() && !resource_metering::has_active_data_sinks()
+        };
+
+        match req.cmd {
+            Some(ReqCmd::Get(mut req)) => {
+                if let Err(e) = check_cluster_id(req.get_context()) {
+                    return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
+                }
+                let penalty_info = self.resource_manager.as_ref().map(|_| {
+                    (
+                        req.get_context().get_resource_control_context().clone(),
+                        req.get_context().get_request_source().to_owned(),
+                    )
+                });
+                let begin = Instant::now();
+                let v = self.storage.try_get_sync(
+                    req.take_context(),
+                    Key::from_raw(req.get_key()),
+                    req.get_version().into(),
+                    req.get_need_commit_ts(),
+                    false,
+                )?;
+                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
+                {
+                    rm.consume_penalty(rc_ctx, req_src);
+                }
+                let elapsed = begin.saturating_elapsed();
+                let mut resp = GetResponse::default();
+                if let Some(err) = extract_region_error(&v) {
+                    resp.set_region_error(err);
+                } else {
+                    match v {
+                        Ok((val, stats)) => {
+                            let exec_detail_v2 = resp.mut_exec_details_v2();
+                            stats
+                                .stats
+                                .write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                            exec_detail_v2
+                                .mut_scan_detail_v2()
+                                .set_get_snapshot_nanos(stats.latency_stats.snapshot_wait_time_ns);
+                            exec_detail_v2
+                                .mut_ru_v2()
+                                .set_storage_processed_keys_get(1);
+                            set_time_detail(exec_detail_v2, elapsed, &stats.latency_stats);
+                            let nanos = elapsed.as_nanos() as u64;
+                            exec_detail_v2
+                                .mut_time_detail()
+                                .set_total_rpc_wall_time_ns(nanos);
+                            exec_detail_v2
+                                .mut_time_detail_v2()
+                                .set_total_rpc_wall_time_ns(nanos);
+                            observe_local_request_stages(GrpcTypeKind::kv_get, exec_detail_v2);
+                            match val {
+                                Some(val) => {
+                                    resp.set_value(val.value);
+                                    if let Some(commit_ts) = val.commit_ts {
+                                        resp.set_commit_ts(commit_ts.into_inner());
+                                    }
+                                }
+                                None => resp.set_not_found(true),
+                            }
+                        }
+                        Err(e) => resp.set_error(extract_key_error(&e)),
+                    }
+                }
+                LOCAL_MSG_HISTOGRAM_STATIC
+                    .kv_get
+                    .observe(elapsed.as_secs_f64());
+                Some(Ok(batch_commands_response::Response {
+                    cmd: Some(RespCmd::Get(resp)),
+                    ..Default::default()
+                }))
+            }
+            Some(ReqCmd::BatchGet(mut req)) => {
+                if let Err(e) = check_cluster_id(req.get_context()) {
+                    return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
+                }
+                let penalty_info = self.resource_manager.as_ref().map(|_| {
+                    (
+                        req.get_context().get_resource_control_context().clone(),
+                        req.get_context().get_request_source().to_owned(),
+                    )
+                });
+                let begin = Instant::now();
+                let keys: Vec<Key> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+                let requested_keys = keys.len() as u64;
+                let v = self.storage.try_batch_get_sync(
+                    req.take_context(),
+                    keys,
+                    req.get_version().into(),
+                    req.get_need_commit_ts(),
+                    false,
+                )?;
+                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
+                {
+                    rm.consume_penalty(rc_ctx, req_src);
+                }
+                let elapsed = begin.saturating_elapsed();
+                let mut resp = BatchGetResponse::default();
+                if let Some(err) = extract_region_error(&v) {
+                    resp.set_region_error(err);
+                } else {
+                    match v {
+                        Ok((kv_res, stats)) => {
+                            let pairs = map_kv_pair_entries(kv_res);
+                            let exec_detail_v2 = resp.mut_exec_details_v2();
+                            stats
+                                .stats
+                                .write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                            exec_detail_v2
+                                .mut_scan_detail_v2()
+                                .set_get_snapshot_nanos(stats.latency_stats.snapshot_wait_time_ns);
+                            exec_detail_v2
+                                .mut_ru_v2()
+                                .set_storage_processed_keys_batch_get(requested_keys);
+                            set_time_detail(exec_detail_v2, elapsed, &stats.latency_stats);
+                            let nanos = elapsed.as_nanos() as u64;
+                            exec_detail_v2
+                                .mut_time_detail()
+                                .set_total_rpc_wall_time_ns(nanos);
+                            exec_detail_v2
+                                .mut_time_detail_v2()
+                                .set_total_rpc_wall_time_ns(nanos);
+                            observe_local_request_stages(
+                                GrpcTypeKind::kv_batch_get,
+                                exec_detail_v2,
+                            );
+                            resp.set_pairs(pairs.into());
+                        }
+                        Err(e) => {
+                            let key_error = extract_key_error(&e);
+                            resp.set_error(key_error.clone());
+                            let mut pair = KvPair::default();
+                            pair.set_error(key_error);
+                            resp.mut_pairs().push(pair);
+                        }
+                    }
+                }
+                LOCAL_MSG_HISTOGRAM_STATIC
+                    .kv_batch_get
+                    .observe(elapsed.as_secs_f64());
+                Some(Ok(batch_commands_response::Response {
+                    cmd: Some(RespCmd::BatchGet(resp)),
+                    ..Default::default()
+                }))
+            }
+            Some(ReqCmd::PessimisticLock(req)) => {
+                if let Err(e) = check_cluster_id(req.get_context()) {
+                    return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
+                }
+                let penalty_info = self.resource_manager.as_ref().map(|_| {
+                    (
+                        req.get_context().get_resource_control_context().clone(),
+                        req.get_context().get_request_source().to_owned(),
+                    )
+                });
+                let mode = req.get_wake_up_mode();
+                let begin = Instant::now();
+                let typed: crate::storage::txn::commands::TypedCommand<
+                    crate::storage::Result<crate::storage::PessimisticLockResults>,
+                > = req.into();
+                let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd
+                else {
+                    unreachable!()
+                };
+                let (v, stats, snapshot_nanos, process_nanos) =
+                    self.storage.try_acquire_pessimistic_lock_sync(cmd, false)?;
+                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
+                {
+                    rm.consume_penalty(rc_ctx, req_src);
+                }
+                let elapsed = begin.saturating_elapsed();
+                let mut resp = PessimisticLockResponse::default();
+                if let Some(err) = extract_region_error(&v) {
+                    resp.set_region_error(err);
+                } else {
+                    match v {
+                        Ok(res) => match mode {
+                            PessimisticLockWakeUpMode::WakeUpModeForceLock => {
+                                let (res, error) = res.into_pb();
+                                resp.set_results(res.into());
+                                if let Some(e) = error {
+                                    if let Some(region_error) =
+                                        extract_region_error_from_error(&e.0)
+                                    {
+                                        resp.set_region_error(region_error);
+                                    } else {
+                                        resp.set_errors(vec![extract_key_error(&e.0)].into());
+                                    }
+                                }
+                            }
+                            PessimisticLockWakeUpMode::WakeUpModeNormal => {
+                                let (values, not_founds) = res.into_legacy_values_and_not_founds();
+                                resp.set_values(values.into());
+                                resp.set_not_founds(not_founds);
+                            }
+                        },
+                        Err(e) => {
+                            resp.set_errors(vec![extract_key_error(&e)].into());
+                        }
+                    }
+                    let exec_detail_v2 = resp.mut_exec_details_v2();
+                    stats.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
+                    exec_detail_v2
+                        .mut_scan_detail_v2()
+                        .set_get_snapshot_nanos(snapshot_nanos);
+                    exec_detail_v2
+                        .mut_write_detail()
+                        .set_process_nanos(process_nanos);
+                    let nanos = elapsed.as_nanos() as u64;
+                    exec_detail_v2
+                        .mut_time_detail()
+                        .set_total_rpc_wall_time_ns(nanos);
+                    exec_detail_v2
+                        .mut_time_detail_v2()
+                        .set_total_rpc_wall_time_ns(nanos);
+                    observe_local_request_stages(GrpcTypeKind::kv_pessimistic_lock, exec_detail_v2);
+                }
+                LOCAL_MSG_HISTOGRAM_STATIC
+                    .kv_pessimistic_lock
+                    .observe(elapsed.as_secs_f64());
+                Some(Ok(batch_commands_response::Response {
+                    cmd: Some(RespCmd::PessimisticLock(resp)),
+                    ..Default::default()
+                }))
+            }
+            Some(ReqCmd::Coprocessor(req)) => {
+                if let Err(e) = check_cluster_id(req.get_context()) {
+                    return Some(Err(e));
+                }
+                if !can_sync_pb_ctx(req.get_context()) {
+                    return None;
+                }
+                let penalty_info = self.resource_manager.as_ref().map(|_| {
+                    (
+                        req.get_context().get_resource_control_context().clone(),
+                        req.get_context().get_request_source().to_owned(),
+                    )
+                });
+                let begin = Instant::now();
+                let mut resp = self
+                    .copr
+                    .try_handle_unary_request_sync(self.storage.get_engine_mut(), req)?;
+                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
+                {
+                    rm.consume_penalty(rc_ctx, req_src);
+                }
+                let elapsed = begin.saturating_elapsed();
+                let exec_detail_v2 = resp.mut_exec_details_v2();
+                let nanos = elapsed.as_nanos() as u64;
+                exec_detail_v2
+                    .mut_time_detail()
+                    .set_total_rpc_wall_time_ns(nanos);
+                exec_detail_v2
+                    .mut_time_detail_v2()
+                    .set_total_rpc_wall_time_ns(nanos);
+                observe_local_request_stages(GrpcTypeKind::coprocessor, exec_detail_v2);
+                LOCAL_MSG_HISTOGRAM_STATIC
+                    .coprocessor
+                    .observe(elapsed.as_secs_f64());
+                Some(Ok(batch_commands_response::Response {
+                    cmd: Some(RespCmd::Coprocessor(resp)),
+                    ..Default::default()
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_get_sync_fast(
+        &mut self,
+        req: crate::server::local::FastGetRequest<'_>,
+    ) -> Option<Result<crate::server::local::FastGetResponse, Error>> {
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return Some(Err(Error::ClusterIDMisMatch {
+                request_id: req.ctx.cluster_id,
+                cluster_id: self.cluster_id,
+            }));
+        }
+        let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let penalty_info = self.resource_manager.as_ref().map(|_| {
+            (
+                pb_ctx.get_resource_control_context().clone(),
+                pb_ctx.get_request_source().to_owned(),
+            )
+        });
+        let begin = Instant::now();
+        let v = self.storage.try_get_sync(
+            pb_ctx,
+            Key::from_raw(req.key),
+            req.version.into(),
+            req.need_commit_ts,
+            true,
+        )?;
+        let Ok((val, stats)) = v else {
+            // Read-only fallback: let the standard protobuf path serialize
+            // region errors or key errors.
+            return None;
+        };
+        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
+            rm.consume_penalty(rc_ctx, req_src);
+        }
+        let elapsed = begin.saturating_elapsed();
+        let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+        let get_snapshot_nanos = stats.latency_stats.snapshot_wait_time_ns;
+        let process_wall_time_ns = stats.latency_stats.process_wall_time_ns;
+        let wait_wall_time_ns = stats.latency_stats.wait_wall_time_ns;
+        if get_snapshot_nanos > 0 {
+            LOCAL_READ_STAGES
+                .kv_get
+                .snapshot
+                .observe(nanos_to_secs(get_snapshot_nanos));
+        }
+        if process_wall_time_ns > 0 {
+            LOCAL_READ_STAGES
+                .kv_get
+                .read_process
+                .observe(nanos_to_secs(process_wall_time_ns));
+        }
+        LOCAL_MSG_HISTOGRAM_STATIC
+            .kv_get
+            .observe(elapsed.as_secs_f64());
+        let (value, commit_ts) = match val {
+            Some(entry) => (
+                Some(entry.value),
+                entry.commit_ts.map_or(0, |ts| ts.into_inner()),
+            ),
+            None => (None, 0),
+        };
+        Some(Ok(crate::server::local::FastGetResponse {
+            value,
+            commit_ts,
+            total_rpc_wall_time_ns,
+            process_wall_time_ns,
+            wait_wall_time_ns,
+            get_snapshot_nanos,
+            total_versions: stats.stats.write.total_op_count() as u64,
+            processed_versions: stats.stats.write.processed_keys as u64,
+            processed_versions_size: stats.stats.processed_size as u64,
+        }))
+    }
+
+    fn try_batch_get_sync_fast(
+        &mut self,
+        req: crate::server::local::FastBatchGetRequest<'_>,
+    ) -> Option<Result<crate::server::local::FastBatchGetResponse, Error>> {
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return Some(Err(Error::ClusterIDMisMatch {
+                request_id: req.ctx.cluster_id,
+                cluster_id: self.cluster_id,
+            }));
+        }
+        let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let penalty_info = self.resource_manager.as_ref().map(|_| {
+            (
+                pb_ctx.get_resource_control_context().clone(),
+                pb_ctx.get_request_source().to_owned(),
+            )
+        });
+        let begin = Instant::now();
+        let keys: Vec<Key> = req.keys.iter().map(|k| Key::from_raw(k)).collect();
+        let v = self.storage.try_batch_get_sync(
+            pb_ctx,
+            keys,
+            req.version.into(),
+            req.need_commit_ts,
+            true,
+        )?;
+        let Ok((kv_res, stats)) = v else {
+            // Read-only fallback: let the protobuf path serialize region or key errors.
+            return None;
+        };
+        let mut pairs = Vec::with_capacity(kv_res.len());
+        for item in kv_res {
+            let Ok((key, val_entry)) = item else {
+                // Per-key lock/error: let the protobuf path serialize the exact KeyError.
+                return None;
+            };
+            pairs.push(crate::server::local::FastKvPair {
+                key,
+                value: val_entry.value,
+                commit_ts: val_entry.commit_ts.map_or(0, |ts| ts.into_inner()),
+            });
+        }
+        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
+            rm.consume_penalty(rc_ctx, req_src);
+        }
+        let elapsed = begin.saturating_elapsed();
+        let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+        let get_snapshot_nanos = stats.latency_stats.snapshot_wait_time_ns;
+        let process_wall_time_ns = stats.latency_stats.process_wall_time_ns;
+        let wait_wall_time_ns = stats.latency_stats.wait_wall_time_ns;
+        if get_snapshot_nanos > 0 {
+            LOCAL_READ_STAGES
+                .kv_batch_get
+                .snapshot
+                .observe(nanos_to_secs(get_snapshot_nanos));
+        }
+        if process_wall_time_ns > 0 {
+            LOCAL_READ_STAGES
+                .kv_batch_get
+                .read_process
+                .observe(nanos_to_secs(process_wall_time_ns));
+        }
+        LOCAL_MSG_HISTOGRAM_STATIC
+            .kv_batch_get
+            .observe(elapsed.as_secs_f64());
+        Some(Ok(crate::server::local::FastBatchGetResponse {
+            pairs,
+            total_rpc_wall_time_ns,
+            process_wall_time_ns,
+            wait_wall_time_ns,
+            get_snapshot_nanos,
+            total_versions: stats.stats.write.total_op_count() as u64,
+            processed_versions: stats.stats.write.processed_keys as u64,
+            processed_versions_size: stats.stats.processed_size as u64,
+        }))
+    }
+
+    fn try_pessimistic_lock_sync_fast(
+        &mut self,
+        req: crate::server::local::FastPessLockRequest<'_>,
+    ) -> Option<Result<crate::server::local::FastPessLockResponse, Error>> {
+        use protobuf::ProtobufEnum;
+
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return Some(Err(Error::ClusterIDMisMatch {
+                request_id: req.ctx.cluster_id,
+                cluster_id: self.cluster_id,
+            }));
+        }
+        let wake_up_mode = PessimisticLockWakeUpMode::from_i32(req.wake_up_mode)?;
+        let allow_lock_with_conflict = match wake_up_mode {
+            PessimisticLockWakeUpMode::WakeUpModeNormal => false,
+            PessimisticLockWakeUpMode::WakeUpModeForceLock => true,
+        };
+        let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let penalty_info = self.resource_manager.as_ref().map(|_| {
+            (
+                pb_ctx.get_resource_control_context().clone(),
+                pb_ctx.get_request_source().to_owned(),
+            )
+        });
+        let begin = Instant::now();
+        let typed = crate::storage::txn::commands::AcquirePessimisticLock::new(
+            vec![(Key::from_raw(req.key), req.should_not_exist, false)],
+            req.primary.to_vec(),
+            req.start_version.into(),
+            req.lock_ttl,
+            req.is_first_lock,
+            req.for_update_ts.into(),
+            crate::storage::lock_manager::WaitTimeout::from_encoded(req.wait_timeout),
+            req.return_values,
+            req.min_commit_ts.into(),
+            req.check_existence,
+            req.lock_only_if_exists,
+            allow_lock_with_conflict,
+            pb_ctx,
+        );
+        let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd else {
+            unreachable!()
+        };
+        let (v, stats, snapshot_nanos, process_nanos) =
+            self.storage.try_acquire_pessimistic_lock_sync(cmd, true)?;
+        let Ok(mut res) = v else {
+            // No lock was written when `try_acquire_pessimistic_lock_sync`
+            // returns Err; let the protobuf path return the exact KeyError or
+            // RegionError.
+            return None;
+        };
+        let key_result = match res.0.pop() {
+            None | Some(crate::storage::PessimisticLockKeyResult::Empty) => {
+                crate::server::local::FastPessLockKeyResult::Empty
+            }
+            Some(crate::storage::PessimisticLockKeyResult::Value(v)) => {
+                crate::server::local::FastPessLockKeyResult::Value(v)
+            }
+            Some(crate::storage::PessimisticLockKeyResult::Existence(e)) => {
+                crate::server::local::FastPessLockKeyResult::Existence(e)
+            }
+            Some(crate::storage::PessimisticLockKeyResult::LockedWithConflict {
+                value,
+                conflict_ts,
+            }) => crate::server::local::FastPessLockKeyResult::LockedWithConflict {
+                value,
+                conflict_ts: conflict_ts.into_inner(),
+            },
+            Some(crate::storage::PessimisticLockKeyResult::Failed(_))
+            | Some(crate::storage::PessimisticLockKeyResult::Waiting) => return None,
+        };
+        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
+            rm.consume_penalty(rc_ctx, req_src);
+        }
+        let elapsed = begin.saturating_elapsed();
+        let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+        if process_nanos > 0 {
+            LOCAL_WRITE_STAGES
+                .kv_pessimistic_lock
+                .scheduler_process
+                .observe(nanos_to_secs(process_nanos));
+        }
+        LOCAL_MSG_HISTOGRAM_STATIC
+            .kv_pessimistic_lock
+            .observe(elapsed.as_secs_f64());
+        Some(Ok(crate::server::local::FastPessLockResponse {
+            key_result,
+            total_rpc_wall_time_ns,
+            process_nanos,
+            get_snapshot_nanos: snapshot_nanos,
+            total_versions: stats.write.total_op_count() as u64,
+            processed_versions: stats.write.processed_keys as u64,
+            processed_versions_size: stats.processed_size as u64,
+        }))
+    }
+
+    fn try_pessimistic_lock_batch_sync_fast(
+        &mut self,
+        req: crate::server::local::FastPessLockBatchRequest<'_>,
+    ) -> Option<Result<crate::server::local::FastPessLockBatchResponse, Error>> {
+        use protobuf::ProtobufEnum;
+
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return Some(Err(Error::ClusterIDMisMatch {
+                request_id: req.ctx.cluster_id,
+                cluster_id: self.cluster_id,
+            }));
+        }
+        if req.keys.is_empty() {
+            return None;
+        }
+        let wake_up_mode = PessimisticLockWakeUpMode::from_i32(req.wake_up_mode)?;
+        let allow_lock_with_conflict = match wake_up_mode {
+            PessimisticLockWakeUpMode::WakeUpModeNormal => false,
+            PessimisticLockWakeUpMode::WakeUpModeForceLock => true,
+        };
+        let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let penalty_info = self.resource_manager.as_ref().map(|_| {
+            (
+                pb_ctx.get_resource_control_context().clone(),
+                pb_ctx.get_request_source().to_owned(),
+            )
+        });
+        let begin = Instant::now();
+        let keys: Vec<(Key, bool, bool)> = req
+            .keys
+            .iter()
+            .map(|k| (Key::from_raw(k.key), k.should_not_exist, false))
+            .collect();
+        let typed = crate::storage::txn::commands::AcquirePessimisticLock::new(
+            keys,
+            req.primary.to_vec(),
+            req.start_version.into(),
+            req.lock_ttl,
+            req.is_first_lock,
+            req.for_update_ts.into(),
+            crate::storage::lock_manager::WaitTimeout::from_encoded(req.wait_timeout),
+            req.return_values,
+            req.min_commit_ts.into(),
+            req.check_existence,
+            req.lock_only_if_exists,
+            allow_lock_with_conflict,
+            pb_ctx,
+        );
+        let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd else {
+            unreachable!()
+        };
+        let (v, stats, snapshot_nanos, process_nanos) =
+            self.storage.try_acquire_pessimistic_lock_sync(cmd, true)?;
+        let Ok(res) = v else {
+            return None;
+        };
+        let mut results = Vec::with_capacity(res.0.len());
+        for kr in res.0 {
+            match kr {
+                crate::storage::PessimisticLockKeyResult::Empty => {
+                    results.push(crate::server::local::FastPessLockKeyResult::Empty);
+                }
+                crate::storage::PessimisticLockKeyResult::Value(v) => {
+                    results.push(crate::server::local::FastPessLockKeyResult::Value(v));
+                }
+                crate::storage::PessimisticLockKeyResult::Existence(e) => {
+                    results.push(crate::server::local::FastPessLockKeyResult::Existence(e));
+                }
+                crate::storage::PessimisticLockKeyResult::LockedWithConflict {
+                    value,
+                    conflict_ts,
+                } => {
+                    results.push(
+                        crate::server::local::FastPessLockKeyResult::LockedWithConflict {
+                            value,
+                            conflict_ts: conflict_ts.into_inner(),
+                        },
+                    );
+                }
+                crate::storage::PessimisticLockKeyResult::Failed(_)
+                | crate::storage::PessimisticLockKeyResult::Waiting => return None,
+            }
+        }
+        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
+            rm.consume_penalty(rc_ctx, req_src);
+        }
+        let elapsed = begin.saturating_elapsed();
+        let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+        if process_nanos > 0 {
+            LOCAL_WRITE_STAGES
+                .kv_pessimistic_lock
+                .scheduler_process
+                .observe(nanos_to_secs(process_nanos));
+        }
+        LOCAL_MSG_HISTOGRAM_STATIC
+            .kv_pessimistic_lock
+            .observe(elapsed.as_secs_f64());
+        Some(Ok(crate::server::local::FastPessLockBatchResponse {
+            results,
+            total_rpc_wall_time_ns,
+            process_nanos,
+            get_snapshot_nanos: snapshot_nanos,
+            total_versions: stats.write.total_op_count() as u64,
+            processed_versions: stats.write.processed_keys as u64,
+            processed_versions_size: stats.processed_size as u64,
+        }))
+    }
+
+    fn try_cop_sync_fast(
+        &mut self,
+        req: crate::server::local::FastCopRequest<'_>,
+    ) -> Option<Result<crate::server::local::FastCopResponse, Error>> {
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return Some(Err(Error::ClusterIDMisMatch {
+                request_id: req.ctx.cluster_id,
+                cluster_id: self.cluster_id,
+            }));
+        }
+        let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let penalty_info = self.resource_manager.as_ref().map(|_| {
+            (
+                pb_ctx.get_resource_control_context().clone(),
+                pb_ctx.get_request_source().to_owned(),
+            )
+        });
+        let begin = Instant::now();
+        let mut resp = self
+            .copr
+            .try_handle_unary_request_sync_fast(self.storage.get_engine_mut(), pb_ctx, &req)?;
+        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
+            rm.consume_penalty(rc_ctx, req_src);
+        }
+        let elapsed = begin.saturating_elapsed();
+        resp.total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+        if resp.get_snapshot_nanos > 0 {
+            LOCAL_READ_STAGES
+                .coprocessor
+                .snapshot
+                .observe(nanos_to_secs(resp.get_snapshot_nanos));
+        }
+        if resp.process_wall_time_ns > 0 {
+            LOCAL_READ_STAGES
+                .coprocessor
+                .read_process
+                .observe(nanos_to_secs(resp.process_wall_time_ns));
+        }
+        LOCAL_MSG_HISTOGRAM_STATIC
+            .coprocessor
+            .observe(elapsed.as_secs_f64());
+        Some(Ok(resp))
+    }
+
     fn health_feedback(&self) -> Option<(HealthFeedback, Duration)> {
         let interval = self.health_feedback_interval?;
         let attacher = HealthFeedbackAttacher::new(
@@ -1438,6 +2145,72 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         );
         Some((attacher.gen_health_feedback_pb(), interval))
     }
+}
+
+fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Context> {
+    if resource_metering::has_active_data_sinks() {
+        return None;
+    }
+    use kvproto::{
+        kvrpcpb::{ApiVersion, CommandPri, IsolationLevel, RequestOrigin},
+        metapb::{Peer, PeerRole, RegionEpoch},
+    };
+    use protobuf::ProtobufEnum;
+
+    let mut ctx = Context::default();
+    ctx.set_region_id(c.region_id);
+    let mut epoch = RegionEpoch::default();
+    epoch.set_conf_ver(c.epoch_conf_ver);
+    epoch.set_version(c.epoch_version);
+    ctx.set_region_epoch(epoch);
+    let mut peer = Peer::default();
+    peer.set_id(c.peer_id);
+    peer.set_store_id(c.peer_store_id);
+    peer.set_role(PeerRole::from_i32(c.peer_role)?);
+    ctx.set_peer(peer);
+    ctx.set_term(c.term);
+    if c.cluster_id != 0 {
+        ctx.set_cluster_id(c.cluster_id);
+    }
+    ctx.set_priority(CommandPri::from_i32(c.priority)?);
+    ctx.set_isolation_level(IsolationLevel::from_i32(c.isolation_level)?);
+    ctx.set_api_version(ApiVersion::from_i32(c.api_version)?);
+    if c.request_origin != 0 {
+        ctx.set_request_origin(RequestOrigin::from_i32(c.request_origin)?);
+    }
+    ctx.set_not_fill_cache(c.not_fill_cache);
+    ctx.set_sync_log(c.sync_log);
+    ctx.set_record_time_stat(c.record_time_stat);
+    ctx.set_record_scan_stat(c.record_scan_stat);
+    ctx.set_max_execution_duration_ms(c.max_execution_duration_ms);
+    ctx.set_busy_threshold_ms(c.busy_threshold_ms);
+    if c.buckets_version != 0 {
+        ctx.set_buckets_version(c.buckets_version);
+    }
+    if c.task_id != 0 {
+        ctx.set_task_id(c.task_id);
+    }
+    if c.resolved_locks_len > 4 {
+        return None;
+    }
+    if c.resolved_locks_len > 0 {
+        let n = usize::from(c.resolved_locks_len);
+        ctx.mut_resolved_locks()
+            .extend_from_slice(&c.resolved_locks[..n]);
+    }
+    if !c.request_source.is_empty() {
+        ctx.set_request_source(std::str::from_utf8(c.request_source).ok()?.to_owned());
+    }
+    if !c.resource_group_name.is_empty() || c.override_priority != 0 {
+        let rc = ctx.mut_resource_control_context();
+        if !c.resource_group_name.is_empty() {
+            rc.set_resource_group_name(
+                std::str::from_utf8(c.resource_group_name).ok()?.to_owned(),
+            );
+        }
+        rc.set_override_priority(c.override_priority);
+    }
+    Some(ctx)
 }
 
 fn response_batch_commands_request<F, T>(
@@ -1752,9 +2525,20 @@ fn handle_measures_for_local(measures: &mut MeasuredBatchResponse) {
         .zip(mem::take(&mut measures.measures))
     {
         let elapsed = now.saturating_duration_since(measure.begin);
-        LOCAL_MSG_HISTOGRAM_VEC
-            .with_label_values(&[measure.label.get_str()])
-            .observe(elapsed.as_secs_f64());
+        let secs = elapsed.as_secs_f64();
+        match measure.label {
+            GrpcTypeKind::kv_get => LOCAL_MSG_HISTOGRAM_STATIC.kv_get.observe(secs),
+            GrpcTypeKind::kv_batch_get => LOCAL_MSG_HISTOGRAM_STATIC.kv_batch_get.observe(secs),
+            GrpcTypeKind::kv_pessimistic_lock => {
+                LOCAL_MSG_HISTOGRAM_STATIC.kv_pessimistic_lock.observe(secs)
+            }
+            GrpcTypeKind::kv_prewrite => LOCAL_MSG_HISTOGRAM_STATIC.kv_prewrite.observe(secs),
+            GrpcTypeKind::kv_commit => LOCAL_MSG_HISTOGRAM_STATIC.kv_commit.observe(secs),
+            GrpcTypeKind::coprocessor => LOCAL_MSG_HISTOGRAM_STATIC.coprocessor.observe(secs),
+            other => LOCAL_MSG_HISTOGRAM_VEC
+                .with_label_values(&[other.get_str()])
+                .observe(secs),
+        }
         record_request_source_metrics(measure.source, elapsed);
         let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
             Get(resp) => Some(resp.mut_exec_details_v2()),

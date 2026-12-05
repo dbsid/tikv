@@ -18,7 +18,7 @@ use crate::{
     DiscardReason, Error as RaftStoreError, Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, LocalReader, PeerMsg, RaftCmdExtraOpts, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter,
+        ReadResponse, SignificantMsg, StoreMsg, StoreRouter,
         fsm::{ChangeObserver, RaftRouter},
         transport::{CasualRouter, ProposalRouter, SignificantRouter},
     },
@@ -139,6 +139,14 @@ where
         req: RaftCmdRequest,
         cb: Callback<EK::Snapshot>,
     ) -> RaftStoreResult<()>;
+
+    fn try_read_local(
+        &mut self,
+        _ctx: &ReadContext,
+        _req: &RaftCmdRequest,
+    ) -> Option<ReadResponse<EK::Snapshot>> {
+        None
+    }
 
     fn release_snapshot_cache(&mut self);
 }
@@ -275,6 +283,14 @@ impl<EK: KvEngine, ER: RaftEngine> LocalReadRouter<EK> for ServerRaftStoreRouter
     ) -> RaftStoreResult<()> {
         self.local_reader.read(ctx, req, cb);
         Ok(())
+    }
+
+    fn try_read_local(
+        &mut self,
+        ctx: &ReadContext,
+        req: &RaftCmdRequest,
+    ) -> Option<ReadResponse<EK::Snapshot>> {
+        self.local_reader.try_read_local(ctx, req)
     }
 
     fn release_snapshot_cache(&mut self) {

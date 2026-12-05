@@ -322,6 +322,11 @@ pub struct BlockCacheConfig {
     pub low_pri_pool_ratio: f64,
     #[online_config(skip)]
     pub memory_allocator: Option<String>,
+    /// Optional per-shard minimum size override used by embedded mode when
+    /// increasing `num_shard_bits` to reduce `LRUCacheShard` mutex contention.
+    #[serde(skip)]
+    #[online_config(skip)]
+    pub min_shard_size: Option<usize>,
 }
 
 impl Default for BlockCacheConfig {
@@ -334,13 +339,18 @@ impl Default for BlockCacheConfig {
             high_pri_pool_ratio: 0.8,
             low_pri_pool_ratio: 0.2,
             memory_allocator: Some(String::from("nodump")),
+            min_shard_size: None,
         }
     }
 }
 
 impl BlockCacheConfig {
     fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
+        let min_shard_size = self
+            .min_shard_size
+            .filter(|&s| s > 0)
+            .unwrap_or(MIN_BLOCK_CACHE_SHARD_SIZE);
+        let max_shard_count = capacity / min_shard_size;
         if max_shard_count < (2 << self.num_shard_bits) {
             max((max_shard_count as f64).log2() as i32, 1)
         } else {
@@ -628,5 +638,27 @@ mod tests {
 
         let shard_bits = config.adjust_shard_bits(ReadableSize::mb(1).0 as usize);
         assert_eq!(shard_bits, 1);
+
+        let mut embedded = BlockCacheConfig::default();
+        embedded.num_shard_bits = 9;
+        embedded.min_shard_size = Some(16 * 1024 * 1024);
+        assert_eq!(
+            embedded.adjust_shard_bits(ReadableSize::gb(1).0 as usize),
+            6
+        );
+        assert_eq!(
+            embedded.adjust_shard_bits(ReadableSize::gb(4).0 as usize),
+            8
+        );
+        assert_eq!(
+            embedded.adjust_shard_bits(ReadableSize::gb(16).0 as usize),
+            9
+        );
+        // Zero override must fall back safely without dividing by zero.
+        embedded.min_shard_size = Some(0);
+        assert_eq!(
+            embedded.adjust_shard_bits(ReadableSize::gb(16).0 as usize),
+            7
+        );
     }
 }

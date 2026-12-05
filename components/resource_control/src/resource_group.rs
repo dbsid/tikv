@@ -1430,6 +1430,37 @@ impl ResourceGroupManager {
         if delay.is_zero() { None } else { Some(delay) }
     }
 
+    /// Side-effect-free admission eligibility check for synchronous fast paths.
+    ///
+    /// Returns `true` only for foreground requests when both fair scheduling
+    /// and admission control for this request class are disabled. Never mutates
+    /// `delayed_req_count` or admission metrics, preventing delay-slot leaks on
+    /// speculative `WOULD_BLOCK` fallbacks and ensuring background tasks and
+    /// admission-controlled/fair-scheduled foreground traffic always run on the
+    /// accounted async path.
+    ///
+    /// Foreground requests are not rejected merely because
+    /// `adjust_group_throttling` set a finite shadow CPU rate limit while
+    /// admission control and fair scheduling are disabled: on the async path
+    /// `compute_admission_delay` returns `None` and foreground
+    /// `with_resource_limiter` runs with `measure_only = true` in that mode.
+    #[inline]
+    pub fn can_admit_sync(&self, is_read: bool, resource_limiter: &ResourceLimiter) -> bool {
+        if resource_limiter.is_background() {
+            return false;
+        }
+        let config = self.config.value();
+        if config.enable_fair_scheduling {
+            return false;
+        }
+        let ac_enabled = if is_read {
+            config.enable_read_admission_control
+        } else {
+            config.enable_write_admission_control
+        };
+        !ac_enabled
+    }
+
     /// Allow, Delay(d) -- caller must release the slot after -- or Reject.
     pub fn admission_decision(
         &self,
@@ -5322,5 +5353,53 @@ pub(crate) mod tests {
 
         mgr.record_ru_consumption("g", 7);
         assert_eq!(open_bucket(&mgr, "g"), 12);
+    }
+
+    #[test]
+    fn test_can_admit_sync_no_delay_slot_leak() {
+        let mgr = ResourceGroupManager::default();
+        let fg = ResourceLimiter::new(
+            "default".to_owned(),
+            f64::INFINITY,
+            f64::INFINITY,
+            1,
+            false,
+        );
+        // Default unlimited foreground limiter is eligible without mutating delayed_req_count.
+        assert!(mgr.can_admit_sync(true, &fg));
+        assert!(mgr.can_admit_sync(false, &fg));
+        assert_eq!(mgr.delayed_req_count.load(Ordering::Relaxed), 0);
+
+        // Background limiter must be rejected without leaking delay slots.
+        let bg = ResourceLimiter::new("bg".to_owned(), 100.0, 100.0, 1, true);
+        for _ in 0..10 {
+            assert!(!mgr.can_admit_sync(true, &bg));
+            assert!(!mgr.can_admit_sync(false, &bg));
+        }
+        assert_eq!(mgr.delayed_req_count.load(Ordering::Relaxed), 0);
+
+        // Foreground limiter with shadow rate limit still uses sync when AC and fair scheduling are disabled.
+        let limited_fg = ResourceLimiter::new("limited".to_owned(), 100.0, f64::INFINITY, 1, false);
+        assert!(mgr.can_admit_sync(true, &limited_fg));
+        assert!(mgr.can_admit_sync(false, &limited_fg));
+        assert_eq!(mgr.delayed_req_count.load(Ordering::Relaxed), 0);
+
+        // Admission control / fair scheduling enabled rejects sync without mutating delayed_req_count.
+        let mgr_ac = ResourceGroupManager::new(Config {
+            enable_read_admission_control: true,
+            enable_write_admission_control: true,
+            ..Default::default()
+        });
+        assert!(!mgr_ac.can_admit_sync(true, &fg));
+        assert!(!mgr_ac.can_admit_sync(false, &fg));
+        assert_eq!(mgr_ac.delayed_req_count.load(Ordering::Relaxed), 0);
+
+        let mgr_fair = ResourceGroupManager::new(Config {
+            enable_fair_scheduling: true,
+            ..Default::default()
+        });
+        assert!(!mgr_fair.can_admit_sync(true, &fg));
+        assert!(!mgr_fair.can_admit_sync(false, &fg));
+        assert_eq!(mgr_fair.delayed_req_count.load(Ordering::Relaxed), 0);
     }
 }

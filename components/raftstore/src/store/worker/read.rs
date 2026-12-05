@@ -1272,6 +1272,52 @@ where
         maybe_tls_local_read_metrics_flush();
     }
 
+    /// Tries to satisfy a leader-lease read synchronously on the calling thread.
+    /// Returns `None` without redirecting to raftstore whenever a local leader
+    /// lease read is not possible, so the caller can fall back to the normal
+    /// asynchronous read path.
+    #[inline]
+    pub fn try_read_local(
+        &mut self,
+        ctx: &ReadContext,
+        req: &RaftCmdRequest,
+    ) -> Option<ReadResponse<E::Snapshot>> {
+        let res = match self.pre_propose_raft_command(req) {
+            Ok(Some((mut delegate, RequestPolicy::ReadLocal))) => {
+                let mut snap_updated = false;
+                let last_valid_ts = delegate.last_valid_ts;
+                if let Some(mut response) = self.try_local_leader_read(
+                    ctx,
+                    req,
+                    &mut delegate,
+                    &mut snap_updated,
+                    last_valid_ts,
+                ) {
+                    TLS_LOCAL_READ_METRICS.with(|m| {
+                        let m = m.borrow_mut();
+                        m.local_received_requests.inc();
+                        m.local_executed_requests.inc();
+                        if !snap_updated {
+                            m.local_executed_snapshot_cache_hit.inc();
+                        }
+                    });
+                    cmd_resp::bind_term(&mut response.response, delegate.term);
+                    if let Some(snap) = response.snapshot.as_mut() {
+                        snap.txn_ext = Some(delegate.txn_ext.clone());
+                        snap.bucket_meta = delegate.bucket_meta.clone();
+                    }
+                    response.txn_extra_op = delegate.txn_extra_op.load();
+                    Some(response)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        maybe_tls_local_read_metrics_flush();
+        res
+    }
+
     pub fn release_snapshot_cache(&mut self) {
         self.snap_cache.clear();
     }

@@ -82,8 +82,8 @@ use crate::{
         txn::{
             Error, ErrorInner, ProcessResult, commands,
             commands::{
-                Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo,
+                Command, CommandExt, RawExt, ReleasedLocks, ResponsePolicy, WriteCommand,
+                WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::FlowController,
             latch::{Latches, Lock},
@@ -633,6 +633,232 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             );
         } else {
             Self::fail_with_busy(tag, callback.into());
+        }
+    }
+
+    /// Tries to execute an in-memory `AcquirePessimisticLock` synchronously on
+    /// the calling thread without scheduling onto the scheduler worker pool.
+    /// Returns `None` whenever the command must use the asynchronous path
+    /// (non-in-memory mode, shared locks, latch contention, leader-lease miss,
+    /// lock wait, quota/admission throttling, or full in-memory lock table).
+    pub(in crate::storage) fn try_acquire_pessimistic_lock_sync(
+        &self,
+        engine: &mut E,
+        mut cmd: commands::AcquirePessimisticLock,
+        fallback_on_err: bool,
+    ) -> Option<(
+        crate::storage::Result<PessimisticLockResults>,
+        Statistics,
+        u64,
+        u64,
+    )> {
+        if self.pessimistic_lock_mode() != PessimisticLockMode::InMemory
+            || !self.inner.feature_gate.can_enable(LAST_CHANGE_TS)
+            || !self.inner.quota_limiter.is_foreground_unlimited()
+            || cmd.keys.iter().any(|k| k.2)
+            || self.inner.too_busy(cmd.ctx.get_region_id())
+            || self.inner.memory_quota.in_use() >= self.inner.memory_quota.capacity()
+        {
+            return None;
+        }
+        if let Some(rm) = self.inner.resource_manager.as_ref() {
+            let rc_ctx = cmd.ctx.get_resource_control_context();
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                &cmd.ctx.request_source,
+                rc_ctx.get_override_priority(),
+            ) {
+                if !rm.can_admit_sync(false, &limiter) {
+                    return None;
+                }
+            }
+        }
+        let deadline = cmd.deadline();
+        if deadline.check().is_err() {
+            return None;
+        }
+        let mut lock = cmd.gen_lock();
+        if !lock.is_write_lock() {
+            return None;
+        }
+        let cid = self.inner.gen_id();
+        if !self.inner.latches.try_acquire_sync(&mut lock, cid) {
+            if lock.owned_count > 0 {
+                tikv_util::defer!(tracker::clear_tls_tracker_token());
+                self.release_latches(lock, cid, None);
+            }
+            return None;
+        }
+        struct SyncLatchGuard<'a, E: Engine, L: LockManager> {
+            sched: &'a TxnScheduler<E, L>,
+            lock: Option<Lock>,
+            cid: u64,
+        }
+        impl<E: Engine, L: LockManager> Drop for SyncLatchGuard<'_, E, L> {
+            fn drop(&mut self) {
+                if let Some(lock) = self.lock.take() {
+                    // `release_latches` may wake a queued async command via
+                    // `TxnScheduler::execute`, which sets `TLS_TRACKER_TOKEN`
+                    // on the calling OS thread; clear it on both normal return
+                    // and unwind.
+                    tikv_util::defer!(tracker::clear_tls_tracker_token());
+                    self.sched.release_latches(lock, self.cid, None);
+                }
+            }
+        }
+        let _latch_guard = SyncLatchGuard {
+            sched: self,
+            lock: Some(lock),
+            cid,
+        };
+
+        let begin = Instant::now();
+        let snap_ctx = SnapContext {
+            pb_ctx: &cmd.ctx,
+            ..Default::default()
+        };
+        let snapshot = match engine.try_snapshot_sync(&snap_ctx) {
+            Some(Ok(snap)) => snap,
+            _ => return None,
+        };
+        let snapshot_nanos = begin.saturating_elapsed().as_nanos() as u64;
+
+        let term = snapshot.ext().get_term();
+        let extra_op = snapshot.ext().get_txn_extra_op();
+        let txn_ext = snapshot.ext().get_txn_ext().cloned();
+        if let Some(term) = term {
+            cmd.ctx.set_term(term.get());
+        }
+        {
+            let ext = txn_ext.as_deref()?;
+            let locks = ext.pessimistic_locks.read();
+            if !locks.is_writable()
+                || locks.term != cmd.ctx.get_term()
+                || locks.version != cmd.ctx.get_region_epoch().get_version()
+            {
+                return None;
+            }
+        }
+
+        const TAG: CommandKind = CommandKind::acquire_pessimistic_lock;
+        let priority_tag = get_priority_tag(cmd.ctx.get_priority());
+        let proc_begin = Instant::now();
+        let mut stat = Statistics::default();
+        let context = WriteContext {
+            lock_mgr: &self.inner.lock_mgr,
+            concurrency_manager: self.inner.concurrency_manager.clone(),
+            extra_op,
+            statistics: &mut stat,
+            async_apply_prewrite: self.inner.enable_async_apply_prewrite,
+            raw_ext: None,
+            txn_status_cache: self.inner.txn_status_cache.clone(),
+        };
+        let write_result = WriteCommand::process_write(cmd, snapshot, context);
+        let process_duration = proc_begin.saturating_elapsed();
+        let process_nanos = process_duration.as_nanos() as u64;
+
+        let mut write_result = match deadline
+            .check()
+            .map_err(StorageError::from)
+            .and(write_result.map_err(StorageError::from))
+        {
+            Err(err) => {
+                if fallback_on_err {
+                    return None;
+                }
+                KV_COMMAND_COUNTER_VEC_STATIC.get(TAG).inc();
+                SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+                    .get(priority_tag)
+                    .inc();
+                SCHED_STAGE_COUNTER_VEC.get(TAG).prepare_write_err.inc();
+                SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+                    .get(TAG)
+                    .observe(process_duration.as_secs_f64());
+                SCHED_HISTOGRAM_VEC_STATIC
+                    .get(TAG)
+                    .observe(begin.saturating_elapsed_secs());
+                return Some((Err(err), stat, snapshot_nanos, process_nanos));
+            }
+            Ok(res) => res,
+        };
+
+        if !write_result.lock_info.is_empty()
+            || !write_result.released_locks.is_empty()
+            || !write_result.lock_guards.is_empty()
+        {
+            return None;
+        }
+        let update_shared_lock = matches!(
+            write_result.pr.get_key_lock_info(),
+            Some(l) if l.is_shared_lock()
+        );
+        if update_shared_lock {
+            return None;
+        }
+        if fallback_on_err {
+            // Ensure no in-memory locks are written and no metrics are
+            // double-counted when the zero-protobuf fast path will fall back to
+            // protobuf to serialize an error or per-key failure.
+            let has_fallback_result = match &write_result.pr {
+                ProcessResult::PessimisticLockRes { res: Ok(res) } => res.0.iter().any(|kr| {
+                    matches!(
+                        kr,
+                        crate::storage::PessimisticLockKeyResult::Failed(_)
+                            | crate::storage::PessimisticLockKeyResult::Waiting
+                    )
+                }),
+                ProcessResult::PessimisticLockRes { res: Err(_) } | ProcessResult::Failed { .. } => {
+                    true
+                }
+                _ => false,
+            };
+            if has_fallback_result {
+                return None;
+            }
+        }
+        if !write_result.to_be_write.modifies.is_empty() {
+            if !self.try_write_in_memory_pessimistic_locks(
+                txn_ext.as_deref(),
+                &mut write_result.to_be_write,
+                &write_result.ctx,
+            ) {
+                return None;
+            }
+            engine.schedule_txn_extra(write_result.to_be_write.extra);
+        }
+
+        if !write_result.known_txn_status.is_empty() {
+            let now = std::time::SystemTime::now();
+            for (start_ts, commit_ts) in write_result.known_txn_status {
+                self.inner
+                    .txn_status_cache
+                    .insert_committed(start_ts, commit_ts, now);
+            }
+        }
+        self.on_acquired_locks_finished(
+            &write_result.ctx.request_source,
+            TaskMetadata::from_ctx(write_result.ctx.get_resource_control_context()),
+            write_result.new_acquired_locks,
+        );
+
+        KV_COMMAND_COUNTER_VEC_STATIC.get(TAG).inc();
+        SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+            .get(priority_tag)
+            .inc();
+        SCHED_STAGE_COUNTER_VEC.get(TAG).write_finish.inc();
+        SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+            .get(TAG)
+            .observe(process_duration.as_secs_f64());
+        SCHED_HISTOGRAM_VEC_STATIC
+            .get(TAG)
+            .observe(begin.saturating_elapsed_secs());
+
+        match write_result.pr {
+            ProcessResult::PessimisticLockRes { res } => {
+                Some((res, stat, snapshot_nanos, process_nanos))
+            }
+            ProcessResult::Failed { err } => Some((Err(err), stat, snapshot_nanos, process_nanos)),
+            _ => unreachable!(),
         }
     }
 

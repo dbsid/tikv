@@ -29,7 +29,7 @@ pub use reporter::{
     ConfigChangeNotifier as ReporterConfigChangeNotifier, Reporter, Task,
     data_sink::DataSink,
     data_sink_reg::DataSinkRegHandle,
-    init_reporter,
+    has_active_data_sinks, init_reporter,
     pubsub::PubSubService,
     single_target::{AddressChangeNotifier, SingleTargetDataSink, init_single_target},
 };

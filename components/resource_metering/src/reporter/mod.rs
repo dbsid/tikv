@@ -8,8 +8,20 @@ pub mod single_target;
 
 use std::{
     fmt::{self, Display, Formatter},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+static ACTIVE_DATA_SINKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when at least one resource-metering data sink (e.g. TopSQL
+/// receiver or pubsub subscriber) is currently registered on any [`Reporter`].
+#[inline]
+pub fn has_active_data_sinks() -> bool {
+    ACTIVE_DATA_SINKS.load(Ordering::Relaxed) > 0
+}
 
 use collections::HashMap;
 use kvproto::resource_usage_agent::ResourceUsageRecord;
@@ -134,7 +146,9 @@ impl Reporter {
                     warn!("too many datasinks"; "count" => self.data_sinks.len());
                     return;
                 }
-                self.data_sinks.insert(id, data_sink);
+                if self.data_sinks.insert(id, data_sink).is_none() {
+                    ACTIVE_DATA_SINKS.fetch_add(1, Ordering::Relaxed);
+                }
 
                 if self.collector.is_none() {
                     let collector = Box::new(CollectorImpl::new(self.scheduler.clone()));
@@ -142,7 +156,9 @@ impl Reporter {
                 }
             }
             DataSinkReg::Deregister { id } => {
-                self.data_sinks.remove(&id);
+                if self.data_sinks.remove(&id).is_some() {
+                    ACTIVE_DATA_SINKS.fetch_sub(1, Ordering::Relaxed);
+                }
 
                 if self.data_sinks.is_empty() {
                     self.collector = None;
@@ -196,8 +212,23 @@ impl Reporter {
 
     fn reset(&mut self) {
         self.collector.take();
+        let active = self.data_sinks.len();
+        if active > 0 {
+            self.data_sinks.clear();
+            ACTIVE_DATA_SINKS.fetch_sub(active, Ordering::Relaxed);
+        }
         self.records.clear();
         self.region_records.clear();
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        let active = self.data_sinks.len();
+        if active > 0 {
+            self.data_sinks.clear();
+            ACTIVE_DATA_SINKS.fetch_sub(active, Ordering::Relaxed);
+        }
     }
 }
 
@@ -469,5 +500,36 @@ mod tests {
         r.shutdown();
         assert_eq!(client.op_count.load(SeqCst), 2);
         assert_eq!(client.region_op_count.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn test_has_active_data_sinks() {
+        let scheduler = LazyWorker::new("test-worker").scheduler();
+        let collector_reg_handle = CollectorRegHandle::new_for_test();
+        let mut r = Reporter::new(Config::default(), collector_reg_handle, scheduler);
+        let before = ACTIVE_DATA_SINKS.load(Ordering::Relaxed);
+
+        let client = MockDataSink::default();
+        r.run(Task::DataSinkReg(DataSinkReg::Register {
+            id: DataSinkId(10),
+            data_sink: Box::new(client),
+        }));
+        assert_eq!(ACTIVE_DATA_SINKS.load(Ordering::Relaxed), before + 1);
+        assert!(has_active_data_sinks());
+
+        r.run(Task::DataSinkReg(DataSinkReg::Deregister {
+            id: DataSinkId(10),
+        }));
+        assert_eq!(ACTIVE_DATA_SINKS.load(Ordering::Relaxed), before);
+
+        // Register again and verify Drop cleans up.
+        let client2 = MockDataSink::default();
+        r.run(Task::DataSinkReg(DataSinkReg::Register {
+            id: DataSinkId(11),
+            data_sink: Box::new(client2),
+        }));
+        assert_eq!(ACTIVE_DATA_SINKS.load(Ordering::Relaxed), before + 1);
+        drop(r);
+        assert_eq!(ACTIVE_DATA_SINKS.load(Ordering::Relaxed), before);
     }
 }

@@ -335,6 +335,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.engine.clone()
     }
 
+    /// Borrow the underlying thread-local `Engine` mutably without cloning.
+    pub fn get_engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
     pub fn get_scheduler(&self) -> TxnScheduler<E, L> {
         self.sched.clone()
     }
@@ -823,6 +828,141 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             resource_limiter,
             Some(deadline),
         )
+    }
+
+    /// Tries to execute a point `get_entry` synchronously on the calling thread
+    /// using leader-lease local read, bypassing the read thread pool. Returns
+    /// `None` whenever the request must fall back to the asynchronous path.
+    pub fn try_get_sync(
+        &mut self,
+        mut ctx: Context,
+        key: Key,
+        start_ts: TimeStamp,
+        load_commit_ts: bool,
+        fallback_on_err: bool,
+    ) -> Option<Result<(Option<ValueEntry>, KvGetStatistics)>> {
+        const CMD: CommandKind = CommandKind::get;
+        if !self.quota_limiter.is_foreground_unlimited() {
+            return None;
+        }
+        let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
+        let rc_ctx = ctx.get_resource_control_context();
+        let metadata = TaskMetadata::from_ctx(rc_ctx);
+        if self
+            .read_pool
+            .check_busy_threshold(busy_threshold, metadata.group_name())
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(rm) = &self.resource_manager {
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                ctx.get_request_source(),
+                rc_ctx.get_override_priority(),
+            ) {
+                if !rm.can_admit_sync(true, &limiter) {
+                    return None;
+                }
+            }
+        }
+        let deadline = Self::get_deadline(&ctx);
+        if deadline.check().is_err() {
+            return None;
+        }
+        if let Err(e) =
+            Self::check_api_version(self.api_version, ctx.api_version, CMD, [key.as_encoded()])
+        {
+            return if fallback_on_err { None } else { Some(Err(e)) };
+        }
+
+        let priority_tag = get_priority_tag(ctx.get_priority());
+        let stage_begin_ts = Instant::now();
+        let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+        let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
+        let snap_ctx = match prepare_snap_ctx(
+            &ctx,
+            iter::once(&key),
+            start_ts,
+            &bypass_locks,
+            &self.concurrency_manager,
+            CMD,
+            deadline,
+        ) {
+            Ok(snap_ctx) => snap_ctx,
+            Err(e) => return if fallback_on_err { None } else { Some(Err(e)) },
+        };
+        let snapshot = match self.engine.try_snapshot_sync(&snap_ctx) {
+            Some(Ok(snapshot)) => snapshot,
+            _ => return None,
+        };
+        if let Err(e) = deadline.check() {
+            return if fallback_on_err {
+                None
+            } else {
+                Some(Err(e.into()))
+            };
+        }
+
+        let stage_snap_recv_ts = Instant::now();
+        let mut statistics = Statistics::default();
+        let snap_store = SnapshotStore::new(
+            snapshot,
+            start_ts,
+            ctx.get_isolation_level(),
+            !ctx.get_not_fill_cache(),
+            bypass_locks,
+            access_locks,
+            false,
+        );
+        let result = snap_store
+            .get_entry(&key, load_commit_ts, &mut statistics)
+            .map_err(Error::from);
+        if fallback_on_err && result.is_err() {
+            return None;
+        }
+        KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+        SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+            .get(priority_tag)
+            .inc();
+        if result.is_ok() {
+            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+        }
+        if let Err(
+            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                mvcc::Error(box mvcc::ErrorInner::DefaultNotFound { .. }),
+            )))),
+        ) = &result
+        {
+            error!("default not found in storage get";
+                "err" => ?e,
+                "RpcContext" => ?&ctx,
+            );
+        }
+        let now = Instant::now();
+        let snapshot_wait_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
+        let process_wall_time = now.saturating_duration_since(stage_snap_recv_ts);
+        SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+            .get(CMD)
+            .observe(duration_to_sec(process_wall_time));
+        SCHED_HISTOGRAM_VEC_STATIC
+            .get(CMD)
+            .observe(duration_to_sec(now.saturating_duration_since(stage_begin_ts)));
+        let latency_stats = StageLatencyStats::from_durations(
+            Duration::ZERO,
+            snapshot_wait_time,
+            snapshot_wait_time,
+            process_wall_time,
+        );
+        Some(result.map(|v| {
+            (
+                v,
+                KvGetStatistics {
+                    stats: statistics,
+                    latency_stats,
+                },
+            )
+        }))
     }
 
     /// Get values of a set of keys with separate context from a snapshot,
@@ -1528,6 +1668,160 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         )
     }
 
+    /// Tries to execute `batch_get` synchronously on the calling thread using
+    /// leader-lease local read, bypassing the read thread pool. Returns `None`
+    /// whenever the request must fall back to the asynchronous path.
+    pub fn try_batch_get_sync(
+        &mut self,
+        mut ctx: Context,
+        keys: Vec<Key>,
+        start_ts: TimeStamp,
+        load_commit_ts: bool,
+        fallback_on_err: bool,
+    ) -> Option<Result<(Vec<Result<KvPairEntry>>, KvGetStatistics)>> {
+        const CMD: CommandKind = CommandKind::batch_get;
+        if !self.quota_limiter.is_foreground_unlimited() {
+            return None;
+        }
+        let busy_threshold = Duration::from_millis(ctx.busy_threshold_ms as u64);
+        let rc_ctx = ctx.get_resource_control_context();
+        let metadata = TaskMetadata::from_ctx(rc_ctx);
+        if self
+            .read_pool
+            .check_busy_threshold(busy_threshold, metadata.group_name())
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(rm) = &self.resource_manager {
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                ctx.get_request_source(),
+                rc_ctx.get_override_priority(),
+            ) {
+                if !rm.can_admit_sync(true, &limiter) {
+                    return None;
+                }
+            }
+        }
+        let deadline = Self::get_deadline(&ctx);
+        if deadline.check().is_err() {
+            return None;
+        }
+        if let Err(e) = Self::check_api_version(
+            self.api_version,
+            ctx.api_version,
+            CMD,
+            keys.iter().map(Key::as_encoded),
+        ) {
+            return if fallback_on_err { None } else { Some(Err(e)) };
+        }
+
+        let priority_tag = get_priority_tag(ctx.get_priority());
+        let stage_begin_ts = Instant::now();
+        let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
+        let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
+        let snap_ctx = match prepare_snap_ctx(
+            &ctx,
+            &keys,
+            start_ts,
+            &bypass_locks,
+            &self.concurrency_manager,
+            CMD,
+            deadline,
+        ) {
+            Ok(snap_ctx) => snap_ctx,
+            Err(e) => return if fallback_on_err { None } else { Some(Err(e)) },
+        };
+        let snapshot = match self.engine.try_snapshot_sync(&snap_ctx) {
+            Some(Ok(snapshot)) => snapshot,
+            _ => return None,
+        };
+        if let Err(e) = deadline.check() {
+            return if fallback_on_err {
+                None
+            } else {
+                Some(Err(e.into()))
+            };
+        }
+
+        let stage_snap_recv_ts = Instant::now();
+        let mut statistics = Vec::with_capacity(keys.len());
+        let snap_store = SnapshotStore::new(
+            snapshot,
+            start_ts,
+            ctx.get_isolation_level(),
+            !ctx.get_not_fill_cache(),
+            bypass_locks,
+            access_locks,
+            false,
+        );
+        let mut stats = Statistics::default();
+        let result = snap_store
+            .batch_get(&keys, load_commit_ts, &mut statistics)
+            .map_err(Error::from)
+            .map(|v| {
+                let kv_pairs: Vec<_> = v
+                    .into_iter()
+                    .zip(keys)
+                    .enumerate()
+                    .filter(|&(i, (ref v, ref _k))| {
+                        stats.add(&statistics[i]);
+                        !(v.is_ok() && v.as_ref().unwrap().is_none())
+                    })
+                    .map(|(_, (v, k))| match v {
+                        Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
+                        Err(e) => Err(Error::from(e)),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                kv_pairs
+            });
+        if fallback_on_err {
+            match &result {
+                Err(_) => return None,
+                Ok(pairs) if pairs.iter().any(Result::is_err) => return None,
+                Ok(_) => {}
+            }
+        }
+        KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+        SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+            .get(priority_tag)
+            .inc();
+        if let Ok(pairs) = &result {
+            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
+                .get(CMD)
+                .observe(pairs.len() as f64);
+        }
+        if let Err(
+            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                mvcc::Error(box mvcc::ErrorInner::DefaultNotFound { .. }),
+            )))),
+        ) = &result
+        {
+            error!("default not found in storage batch_get";
+                "err" => ?e,
+                "RpcContext" => ?&ctx,
+            );
+        }
+        let now = Instant::now();
+        let snapshot_wait_time = stage_snap_recv_ts.saturating_duration_since(stage_begin_ts);
+        let process_wall_time = now.saturating_duration_since(stage_snap_recv_ts);
+        SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+            .get(CMD)
+            .observe(duration_to_sec(process_wall_time));
+        SCHED_HISTOGRAM_VEC_STATIC
+            .get(CMD)
+            .observe(duration_to_sec(now.saturating_duration_since(stage_begin_ts)));
+        let latency_stats = StageLatencyStats::from_durations(
+            Duration::ZERO,
+            snapshot_wait_time,
+            snapshot_wait_time,
+            process_wall_time,
+        );
+        Some(result.map(|v| (v, KvGetStatistics { stats, latency_stats })))
+    }
+
     /// Scan keys in [`start_key`, `end_key`) up to `limit` keys from the
     /// snapshot. If `reverse_scan` is true, it scans [`end_key`,
     /// `start_key`) in descending order. If `end_key` is `None`, it means
@@ -1989,6 +2283,49 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.sched.run_cmd(cmd, T::callback(callback));
 
         Ok(())
+    }
+
+    /// Tries to execute an in-memory `AcquirePessimisticLock` synchronously on
+    /// the calling thread, bypassing the scheduler thread pool. Returns `None`
+    /// whenever the request must fall back to the asynchronous path.
+    pub fn try_acquire_pessimistic_lock_sync(
+        &mut self,
+        cmd: crate::storage::txn::commands::AcquirePessimisticLock,
+        fallback_on_err: bool,
+    ) -> Option<(Result<PessimisticLockResults>, Statistics, u64, u64)> {
+        fail_point!("storage_drop_message", |_| None);
+        if let Err(e) = Self::check_api_version(
+            self.api_version,
+            cmd.ctx.api_version,
+            CommandKind::acquire_pessimistic_lock,
+            cmd.keys.iter().map(|k| k.0.as_encoded()),
+        ) {
+            return if fallback_on_err {
+                None
+            } else {
+                Some((Err(e), Statistics::default(), 0, 0))
+            };
+        }
+        for (k, ..) in &cmd.keys {
+            let key_size = k.as_encoded().len();
+            if key_size > self.max_key_size {
+                return if fallback_on_err {
+                    None
+                } else {
+                    Some((
+                        Err(Error::from(ErrorInner::KeyTooLarge {
+                            size: key_size,
+                            limit: self.max_key_size,
+                        })),
+                        Statistics::default(),
+                        0,
+                        0,
+                    ))
+                };
+            }
+        }
+        self.sched
+            .try_acquire_pessimistic_lock_sync(&mut self.engine, cmd, fallback_on_err)
     }
 
     // The entry point of the raw atomic command scheduler.
