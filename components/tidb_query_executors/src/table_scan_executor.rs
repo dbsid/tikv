@@ -101,6 +101,12 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
 
         let load_commit_ts = column_id_index.contains_key(&EXTRA_COMMIT_TS_COL_ID);
         let no_common_handle = primary_column_ids.is_empty();
+        let common_handle_point_cols =
+            if !no_common_handle && primary_prefix_column_ids.is_empty() {
+                primary_column_ids.len()
+            } else {
+                0
+            };
         let imp = TableScanExecutorImpl {
             context: EvalContext::new(config),
             schema,
@@ -118,6 +124,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             is_backward,
             is_key_only,
             accept_point_range: no_common_handle,
+            accept_common_handle_point_cols: common_handle_point_cols,
             is_scanned_range_aware,
             load_commit_ts,
         })?;

@@ -12,7 +12,10 @@ use tidb_query_common::{
         scanner::{RangesScanner, RangesScannerOptions},
     },
 };
-use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
+use tidb_query_datatype::{
+    codec::{batch::LazyBatchColumnVec, datum, table},
+    expr::EvalContext,
+};
 use tipb::{ColumnInfo, FieldType};
 use txn_types::TimeStamp;
 
@@ -81,8 +84,76 @@ pub struct ScanExecutorOptions<S, I> {
     pub is_backward: bool,
     pub is_key_only: bool,
     pub accept_point_range: bool,
+    pub accept_common_handle_point_cols: usize,
     pub is_scanned_range_aware: bool,
     pub load_commit_ts: bool,
+}
+
+/// Returns true if `range` is an exact single-row point range for a clustered
+/// (common-handle) table whose primary key consists of `primary_col_count`
+/// non-prefix columns.
+#[inline]
+pub(crate) fn is_common_handle_point_range<F: KvFormat>(
+    range: &KeyRange,
+    primary_col_count: usize,
+) -> bool {
+    if primary_col_count == 0 || !tidb_query_common::util::is_point(range) {
+        return false;
+    }
+    let Ok((_, raw_start)) = F::parse_keyspace(range.get_start()) else {
+        return false;
+    };
+    if raw_start.len() <= table::PREFIX_LEN || table::check_record_key(raw_start).is_err() {
+        return false;
+    }
+    let mut rem = &raw_start[table::PREFIX_LEN..];
+    // TiDB's `kv.NewCommonHandle` zero-pads every stored common handle shorter
+    // than 9 bytes to 9 bytes (keeping it distinct from 8-byte IntHandle),
+    // whereas `CommonHandleRangesToKVRanges` constructs point KeyRanges from
+    // the unpadded encoded datum (e.g., single-column DECIMAL(10, 2) is 8
+    // bytes). Using PointGetter on an unpadded <9-byte start key would miss
+    // the padded stored row key.
+    if rem.len() < 9 {
+        return false;
+    }
+    for _ in 0..primary_col_count {
+        if rem.is_empty() {
+            return false;
+        }
+        let flag = rem[0];
+        match flag {
+            datum::INT_FLAG
+            | datum::UINT_FLAG
+            | datum::BYTES_FLAG
+            | datum::FLOAT_FLAG
+            | datum::DURATION_FLAG
+            | datum::DECIMAL_FLAG => {}
+            _ => return false,
+        }
+        let Ok((encoded, rest)) = datum::split_datum(rem, false) else {
+            return false;
+        };
+        if flag == datum::DECIMAL_FLAG && (encoded.len() < 3 || encoded[1] == 0) {
+            return false;
+        }
+        if flag == datum::BYTES_FLAG {
+            let payload = &encoded[1..];
+            if payload.is_empty() || payload.len() % 9 != 0 {
+                return false;
+            }
+            let marker = *payload.last().unwrap();
+            if !(0xF7..=0xFE).contains(&marker) {
+                return false;
+            }
+            let pad_len = (!marker) as usize;
+            let group = &payload[payload.len() - 9..];
+            if group[8 - pad_len..8].iter().any(|&b| b != 0) {
+                return false;
+            }
+        }
+        rem = rest;
+    }
+    rem.is_empty()
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -95,6 +166,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_backward,
             is_key_only,
             accept_point_range,
+            accept_common_handle_point_cols,
             is_scanned_range_aware,
             load_commit_ts,
         }: ScanExecutorOptions<S, I>,
@@ -110,7 +182,15 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 storage,
                 ranges: key_ranges
                     .into_iter()
-                    .map(|r| Range::from_pb_range(r, accept_point_range))
+                    .map(|r| {
+                        let is_point = accept_point_range
+                            || (accept_common_handle_point_cols > 0
+                                && is_common_handle_point_range::<F>(
+                                    &r,
+                                    accept_common_handle_point_cols,
+                                ));
+                        Range::from_pb_range(r, is_point)
+                    })
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
@@ -317,5 +397,102 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     #[inline]
     fn can_be_cached(&self) -> bool {
         self.scanner.can_be_cached()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api_version::{ApiV1, ApiV2};
+    use tidb_query_common::util::convert_to_prefix_next;
+    use tidb_query_datatype::{
+        codec::{Datum, datum, mysql::Decimal, table},
+        expr::EvalContext,
+    };
+
+    use super::*;
+
+    fn make_common_handle_key(table_id: i64, datums: &[Datum]) -> Vec<u8> {
+        let mut ctx = EvalContext::default();
+        let encoded = datum::encode_key(&mut ctx, datums).unwrap();
+        table::encode_common_handle(table_id, &encoded)
+    }
+
+    fn make_point_range(start: Vec<u8>) -> KeyRange {
+        let mut end = start.clone();
+        convert_to_prefix_next(&mut end);
+        let mut kr = KeyRange::default();
+        kr.set_start(start);
+        kr.set_end(end);
+        kr
+    }
+
+    #[test]
+    fn test_is_common_handle_point_range() {
+        let full_int_key = make_common_handle_key(42, &[Datum::I64(1), Datum::I64(100)]);
+        let full_int_range = make_point_range(full_int_key.clone());
+        assert!(is_common_handle_point_range::<ApiV1>(&full_int_range, 2));
+        // Fewer PK columns encoded than table's PK -> prefix range, not point.
+        assert!(!is_common_handle_point_range::<ApiV1>(&full_int_range, 3));
+        // More datums than PK columns -> not point.
+        assert!(!is_common_handle_point_range::<ApiV1>(&full_int_range, 1));
+        assert!(!is_common_handle_point_range::<ApiV1>(&full_int_range, 0));
+
+        // Mixed INT + BYTES common handle.
+        let full_bytes_key =
+            make_common_handle_key(42, &[Datum::I64(7), Datum::Bytes(b"hello_world".to_vec())]);
+        let full_bytes_range = make_point_range(full_bytes_key.clone());
+        assert!(is_common_handle_point_range::<ApiV1>(&full_bytes_range, 2));
+        assert!(!is_common_handle_point_range::<ApiV1>(&full_bytes_range, 3));
+
+        // Short (<9 byte) single-column DECIMAL(10, 2) common handle: TiDB
+        // zero-pads stored keys to 9 bytes while KeyRange start is 8 bytes, so
+        // it must NOT be treated as a point range.
+        let short_dec: Decimal = "12.34".parse().unwrap();
+        let short_dec = short_dec.convert_to(&mut EvalContext::default(), 10, 2).unwrap();
+        let short_dec_key = make_common_handle_key(42, &[Datum::Dec(short_dec)]);
+        assert!(short_dec_key.len() - table::PREFIX_LEN < 9);
+        let short_dec_range = make_point_range(short_dec_key);
+        assert!(!is_common_handle_point_range::<ApiV1>(&short_dec_range, 1));
+
+        // >= 9 byte DECIMAL(20, 2) common handle is never zero-padded.
+        let wide_dec: Decimal = "123456789012345678.90".parse().unwrap();
+        let wide_dec = wide_dec.convert_to(&mut EvalContext::default(), 20, 2).unwrap();
+        let wide_dec_key = make_common_handle_key(42, &[Datum::Dec(wide_dec)]);
+        assert!(wide_dec_key.len() - table::PREFIX_LEN >= 9);
+        let wide_dec_range = make_point_range(wide_dec_key);
+        assert!(is_common_handle_point_range::<ApiV1>(&wide_dec_range, 1));
+
+        // BYTES_FLAG ending with 0xFF marker (e.g., crafted/LowExclude) must return false.
+        let mut ff_bytes_key = full_bytes_key.clone();
+        *ff_bytes_key.last_mut().unwrap() = 0xFF;
+        let ff_bytes_range = make_point_range(ff_bytes_key);
+        assert!(!is_common_handle_point_range::<ApiV1>(&ff_bytes_range, 2));
+
+        // BYTES_FLAG with non-zero padding byte in final 9-byte group must return false.
+        let mut bad_pad_key = make_common_handle_key(42, &[Datum::Bytes(b"abc".to_vec())]);
+        let pad_pos = bad_pad_key.len() - 2; // padding byte before marker
+        bad_pad_key[pad_pos] = 0x01;
+        let bad_pad_range = make_point_range(bad_pad_key);
+        assert!(!is_common_handle_point_range::<ApiV1>(&bad_pad_range, 1));
+
+        // ApiV2 keyspace-prefixed common handle key.
+        let mut v2_key = vec![b'x', 0, 0, 1];
+        v2_key.extend_from_slice(&full_int_key);
+        let v2_range = make_point_range(v2_key);
+        assert!(is_common_handle_point_range::<ApiV2>(&v2_range, 2));
+        assert!(!is_common_handle_point_range::<ApiV2>(&v2_range, 3));
+
+        // Non-point interval range [k1, k2) where k2 != prefix_next(k1).
+        let k2 = make_common_handle_key(42, &[Datum::I64(1), Datum::I64(105)]);
+        let mut interval = KeyRange::default();
+        interval.set_start(full_int_key.clone());
+        interval.set_end(k2);
+        assert!(!is_common_handle_point_range::<ApiV1>(&interval, 2));
+
+        // Extra trailing bytes -> not a valid exact point key.
+        let mut bad_key = full_int_key;
+        bad_key.push(0x01);
+        let bad_range = make_point_range(bad_key);
+        assert!(!is_common_handle_point_range::<ApiV1>(&bad_range, 2));
     }
 }

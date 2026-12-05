@@ -156,6 +156,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             is_backward,
             is_key_only: false,
             accept_point_range: unique,
+            accept_common_handle_point_cols: 0,
             is_scanned_range_aware,
             load_commit_ts: false,
         })?;
