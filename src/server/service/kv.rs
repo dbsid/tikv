@@ -1387,21 +1387,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
     {
         let (tx, mut rx) = unbounded(WakePolicy::Immediately);
         let mut batcher = None;
-        let res = handle_batch_commands_request(
-            self.cluster_id,
-            &mut batcher,
-            &self.storage,
-            &self.copr,
-            &self.copr_v2,
-            LOCAL_PEER,
-            0,
-            req,
-            &tx,
-            &self.resource_manager,
-        );
-        // `handle_batch_commands_request` may leave the newly spawned async
-        // task's TrackerToken in thread-local storage on the calling Go thread.
-        tracker::clear_tls_tracker_token();
+        let res = {
+            // `handle_batch_commands_request` may leave the newly spawned async
+            // task's TrackerToken in thread-local storage on the calling Go
+            // thread; clear it on both normal return and unwind.
+            tikv_util::defer!(tracker::clear_tls_tracker_token());
+            handle_batch_commands_request(
+                self.cluster_id,
+                &mut batcher,
+                &self.storage,
+                &self.copr,
+                &self.copr_v2,
+                LOCAL_PEER,
+                0,
+                req,
+                &tx,
+                &self.resource_manager,
+            )
+        };
         // Only the spawned request task holds a sender now, so the receiver
         // ends if the task finishes without a response.
         drop(tx);
@@ -1447,17 +1450,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }
             Ok(())
         };
-        // Distributed tracing (`trace_id`) and active TopSQL reporting
-        // (`resource_group_tag` when resource_metering has an active data sink)
-        // require the async path's tracker/metering wrappers. TiDB attaches
-        // `resource_group_tag` and `source_stmt` to every SQL RPC even when
-        // TopSQL is disabled; fast synchronous reads/locks do not consume them,
-        // and blocking lock waits or slow/deadline Coprocessor calls fall back
-        // to the async path with the full Context intact.
+        // Distributed tracing (`trace_id`) and active resource-metering reporting
+        // (TopSQL / PubSub sinks, including region-level network-IO collection on
+        // untagged requests) require the async path's tracker/metering wrappers.
+        // TiDB attaches `resource_group_tag` and `source_stmt` to every SQL RPC
+        // even when TopSQL is disabled; fast synchronous reads/locks do not
+        // consume them, and blocking lock waits or slow/deadline Coprocessor
+        // calls fall back to the async path with the full Context intact.
         let can_sync_pb_ctx = |ctx: &Context| -> bool {
-            ctx.get_trace_id().is_empty()
-                && (ctx.get_resource_group_tag().is_empty()
-                    || !resource_metering::has_active_data_sinks())
+            ctx.get_trace_id().is_empty() && !resource_metering::has_active_data_sinks()
         };
 
         match req.cmd {

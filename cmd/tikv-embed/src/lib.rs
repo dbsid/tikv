@@ -242,7 +242,7 @@ pub unsafe extern "C" fn tikv_embed_start(argv: *const *const c_char, argc: i32)
 /// `TIKV_EMBED_TIMEOUT`, or `TIKV_EMBED_EXITED` if TiKV stopped.
 #[unsafe(no_mangle)]
 pub extern "C" fn tikv_embed_wait_ready(timeout_ms: u64) -> i32 {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
     loop {
         if local::is_ready() {
             return TIKV_EMBED_OK;
@@ -250,7 +250,7 @@ pub extern "C" fn tikv_embed_wait_ready(timeout_ms: u64) -> i32 {
         if STATE.load(Ordering::SeqCst) == STATE_EXITED {
             return TIKV_EMBED_EXITED;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return TIKV_EMBED_TIMEOUT;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1555,7 +1555,7 @@ pub unsafe extern "C" fn tikv_embed_submit(
             rv2.cv.notify_one();
         }
     });
-    let deadline = Instant::now() + Duration::from_micros(wait_us);
+    let deadline = Instant::now().checked_add(Duration::from_micros(wait_us));
     let mut slot = rv.slot.lock().unwrap();
     loop {
         if let Slot::Done(..) = *slot {
@@ -1565,12 +1565,16 @@ pub unsafe extern "C" fn tikv_embed_submit(
             into_raw(buf, resp, resp_len);
             return code;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            *slot = Slot::Detached;
-            return TIKV_EMBED_PENDING;
+        if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                *slot = Slot::Detached;
+                return TIKV_EMBED_PENDING;
+            }
+            slot = rv.cv.wait_timeout(slot, deadline - now).unwrap().0;
+        } else {
+            slot = rv.cv.wait(slot).unwrap();
         }
-        slot = rv.cv.wait_timeout(slot, deadline - now).unwrap().0;
     }
 }
 
@@ -1646,9 +1650,9 @@ pub extern "C" fn tikv_embed_stop(graceful: bool, timeout_ms: u64) -> i32 {
         ServiceEvent::Exit
     };
     let _ = runtime.service_event_tx.send(event);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
     while STATE.load(Ordering::SeqCst) != STATE_EXITED {
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return TIKV_EMBED_TIMEOUT;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2700,6 +2704,12 @@ mod tests {
             unsafe { tikv_embed_health_feedback(&mut out, &mut len, &mut interval) },
             TIKV_EMBED_UNAVAILABLE
         );
+        // Huge wait timeouts must not overflow Instant::now() + Duration.
+        assert_eq!(tikv_embed_wait_ready(u64::MAX), TIKV_EMBED_OK);
+        let (rc, data) = submit(&req, 42, u64::MAX);
+        assert_eq!(rc, TIKV_EMBED_OK);
+        let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&data).unwrap();
+        assert_eq!(resp.get_get().get_value(), b"v");
         local::unregister();
     }
 }

@@ -684,8 +684,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let cid = self.inner.gen_id();
         if !self.inner.latches.try_acquire_sync(&mut lock, cid) {
             if lock.owned_count > 0 {
+                tikv_util::defer!(tracker::clear_tls_tracker_token());
                 self.release_latches(lock, cid, None);
-                tracker::clear_tls_tracker_token();
             }
             return None;
         }
@@ -697,11 +697,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         impl<E: Engine, L: LockManager> Drop for SyncLatchGuard<'_, E, L> {
             fn drop(&mut self) {
                 if let Some(lock) = self.lock.take() {
-                    self.sched.release_latches(lock, self.cid, None);
                     // `release_latches` may wake a queued async command via
                     // `TxnScheduler::execute`, which sets `TLS_TRACKER_TOKEN`
-                    // on the calling OS thread; clear it before returning.
-                    tracker::clear_tls_tracker_token();
+                    // on the calling OS thread; clear it on both normal return
+                    // and unwind.
+                    tikv_util::defer!(tracker::clear_tls_tracker_token());
+                    self.sched.release_latches(lock, self.cid, None);
                 }
             }
         }

@@ -681,6 +681,11 @@ where
         &mut self,
         ctx: &SnapContext<'_>,
     ) -> Option<kv::Result<Self::IMSnap>> {
+        // `replace_snapshot` unwraps `Arc::into_inner`, which requires the
+        // snapshot not to be shared with `LocalReader::snap_cache`.
+        if ctx.read_id.is_some() {
+            return None;
+        }
         try_snapshot_sync(&mut self.router, ctx).map(|res| {
             res.map(|region_snap| {
                 region_snap.replace_snapshot(move |disk_snap, pinned| {
