@@ -184,6 +184,10 @@ make_static_metric! {
         "stage" => { latch_wait, pessimistic_lock_wait, scheduler_process, persist_log, commit_log, apply_wait, apply_log },
     }
 
+    pub struct LocalMsgHistogramStatic: Histogram {
+        "type" => { kv_get, kv_batch_get, kv_pessimistic_lock, kv_prewrite, kv_commit, coprocessor },
+    }
+
     pub label_enum GlobalGrpcTypeKind {
         kv_get,
     }
@@ -282,6 +286,8 @@ lazy_static! {
         exponential_buckets(5e-6, 2.0, 24).unwrap() // 5us ~ 42s
     )
     .unwrap();
+    pub static ref LOCAL_MSG_HISTOGRAM_STATIC: LocalMsgHistogramStatic =
+        LocalMsgHistogramStatic::from(&LOCAL_MSG_HISTOGRAM_VEC);
     static ref LOCAL_REQUEST_STAGES: HistogramVec = register_histogram_vec!(
         "tikv_server_local_request_stage_duration_seconds",
         "Nonzero stage durations from local KV response execution details",

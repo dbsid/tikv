@@ -654,6 +654,10 @@ where
         async_snapshot(&mut self.router, ctx)
     }
 
+    fn try_snapshot_sync(&mut self, ctx: &SnapContext<'_>) -> Option<kv::Result<Self::Snap>> {
+        try_snapshot_sync(&mut self.router, ctx)
+    }
+
     fn release_snapshot(&mut self) {
         self.router.release_snapshot_cache();
     }
@@ -669,6 +673,19 @@ where
             // so the `replace_snapshot` can be removed.
             region_snap.replace_snapshot(move |disk_snap, pinned| {
                 HybridEngineSnapshot::from_observed_snapshot(disk_snap, pinned)
+            })
+        })
+    }
+
+    fn try_in_memory_snapshot_sync(
+        &mut self,
+        ctx: &SnapContext<'_>,
+    ) -> Option<kv::Result<Self::IMSnap>> {
+        try_snapshot_sync(&mut self.router, ctx).map(|res| {
+            res.map(|region_snap| {
+                region_snap.replace_snapshot(move |disk_snap, pinned| {
+                    HybridEngineSnapshot::from_observed_snapshot(disk_snap, pinned)
+                })
             })
         })
     }
@@ -731,6 +748,50 @@ where
                 .map_err(|e| box_err!(e)),
             None => Err(box_err!("region_info_accessor is not available")),
         }
+    }
+}
+
+fn try_snapshot_sync<E, S>(
+    router: &mut RaftRouterWrap<S, E>,
+    ctx: &SnapContext<'_>,
+) -> Option<kv::Result<RegionSnapshot<E::Snapshot>>>
+where
+    E: KvEngine,
+    S: RaftStoreRouter<E> + LocalReadRouter<E> + 'static,
+{
+    if ctx.pb_ctx.get_stale_read()
+        || ctx.pb_ctx.get_replica_read()
+        || ctx.extra_region_override.is_some()
+        || ctx.allowed_in_flashback
+    {
+        return None;
+    }
+    let mut req = Request::default();
+    req.set_cmd_type(CmdType::Snap);
+    let mut header = new_request_header(ctx.pb_ctx, None);
+    let need_encoded_start_ts = ctx.start_ts.is_none_or(|ts| !ts.is_zero());
+    if need_encoded_start_ts {
+        encode_start_ts_into_flag_data(&mut header, ctx.start_ts.unwrap_or_default().into_inner());
+    }
+    let mut cmd = RaftCmdRequest::default();
+    cmd.set_header(header);
+    cmd.set_requests(vec![req].into());
+
+    let begin_instant = Instant::now();
+    let read_ctx = ReadContext::new(ctx.read_id.clone(), ctx.start_ts.map(|ts| ts.into_inner()));
+    let read_resp = router.try_read_local(&read_ctx, &cmd)?;
+    match on_read_result(read_resp) {
+        Ok(CmdRes::Snap(s)) => {
+            let elapse = begin_instant.saturating_elapsed_secs();
+            ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
+            ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
+            ASYNC_REQUESTS_DURATIONS_VEC
+                .snapshot_local_read
+                .observe(elapse);
+            ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
+            Some(Ok(s))
+        }
+        _ => None,
     }
 }
 

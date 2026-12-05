@@ -300,6 +300,15 @@ impl QuotaLimiter {
             .speed_limit()
     }
 
+    #[inline]
+    pub fn is_foreground_unlimited(&self) -> bool {
+        let l = &self.foreground_limiters;
+        l.cputime_limiter.speed_limit().is_infinite()
+            && l.write_bandwidth_limiter.speed_limit().is_infinite()
+            && l.read_bandwidth_limiter.speed_limit().is_infinite()
+            && l.iops_limiter.speed_limit().is_infinite()
+    }
+
     fn max_delay_duration(&self) -> Duration {
         Duration::from_nanos(self.max_delay_duration.load(Ordering::Relaxed))
     }

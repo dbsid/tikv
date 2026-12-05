@@ -394,6 +394,13 @@ pub trait Engine: Send + Clone + 'static {
     /// future is polled or not.
     fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes;
 
+    /// Tries to get a leader-lease snapshot synchronously on the calling thread.
+    /// Returns `None` if a synchronous local read cannot be satisfied so the
+    /// caller can fall back to `async_snapshot`.
+    fn try_snapshot_sync(&mut self, _ctx: &SnapContext<'_>) -> Option<Result<Self::Snap>> {
+        None
+    }
+
     type IMSnap: Snapshot;
     type IMSnapshotRes: Future<Output = Result<Self::IMSnap>> + Send + 'static;
     /// Get a snapshot asynchronously.
@@ -401,6 +408,13 @@ pub trait Engine: Send + Clone + 'static {
     /// Note the snapshot is queried immediately no matter whether the returned
     /// future is polled or not.
     fn async_in_memory_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::IMSnapshotRes;
+
+    /// Tries to get an in-memory/hybrid leader-lease snapshot synchronously on
+    /// the calling thread. Returns `None` if a synchronous local read cannot be
+    /// satisfied so the caller can fall back to `async_in_memory_snapshot`.
+    fn try_in_memory_snapshot_sync(&mut self, _ctx: &SnapContext<'_>) -> Option<Result<Self::IMSnap>> {
+        None
+    }
 
     /// Precheck request which has write with it's context.
     fn precheck_write_with_ctx(&self, _ctx: &Context) -> Result<()> {

@@ -978,6 +978,594 @@ impl<E: Engine> Endpoint<E> {
         Either::Right(fut)
     }
 
+    /// Polls a coprocessor request future synchronously on the calling thread up
+    /// to `MAX_SYNC_POLLS` cooperative self-wakes. Returns `None` if the future
+    /// genuinely blocks (not self-woken) or exceeds the poll budget, replacing
+    /// the thread-local waker on non-self-woken `Pending` so any late external
+    /// wake (e.g. from a dynamically enabled quota timer) cannot race with
+    /// subsequent calls.
+    fn poll_cop_future_sync<Fut, T>(
+        mut fut: std::pin::Pin<Box<Fut>>,
+        deadline: &Deadline,
+    ) -> Option<Result<T>>
+    where
+        Fut: std::future::Future<Output = Result<T>> + ?Sized,
+    {
+        use std::{
+            cell::RefCell,
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Context as TaskContext, Poll},
+        };
+
+        use futures::task::{ArcWake, waker_ref};
+
+        struct SyncCopWaker(AtomicBool);
+        impl ArcWake for SyncCopWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::Release);
+            }
+        }
+        thread_local! {
+            static SYNC_COP_WAKER: RefCell<Arc<SyncCopWaker>> =
+                RefCell::new(Arc::new(SyncCopWaker(AtomicBool::new(false))));
+        }
+
+        const MAX_SYNC_POLLS: usize = 64;
+        SYNC_COP_WAKER.with(|cell| {
+            let sync_waker = cell.borrow().clone();
+            let waker = waker_ref(&sync_waker);
+            let mut cx = TaskContext::from_waker(&waker);
+            for _ in 0..MAX_SYNC_POLLS {
+                sync_waker.0.store(false, Ordering::Release);
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => return Some(res),
+                    Poll::Pending => {
+                        if !sync_waker.0.load(Ordering::Acquire) {
+                            drop(fut);
+                            *cell.borrow_mut() = Arc::new(SyncCopWaker(AtomicBool::new(false)));
+                            return None;
+                        }
+                        if let Err(e) = deadline.check() {
+                            return Some(Err(e.into()));
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Tries to execute a single-region unary DAG coprocessor request
+    /// synchronously on the calling thread using leader-lease local snapshot,
+    /// bypassing the read thread pool and async callback handoff. Returns
+    /// `None` whenever the request must fall back to the asynchronous path
+    /// (non-DAG, batched tasks, IndexLookUp, replica/stale read, lease miss,
+    /// resource/quota/semaphore constraints, or long-running scans).
+    pub fn try_handle_unary_request_sync(
+        &self,
+        engine: &mut E,
+        mut req: coppb::Request,
+    ) -> Option<coppb::Response> {
+        if req.get_tp() != REQ_TYPE_DAG
+            || !req.get_tasks().is_empty()
+            || req.get_ranges().len() > 512
+            || !self.quota_limiter.is_foreground_unlimited()
+            || self.memory_quota.in_use() >= self.memory_quota.capacity()
+        {
+            return None;
+        }
+        let ctx = req.get_context();
+        if ctx.get_api_version() == kvrpcpb::ApiVersion::V3
+            || ctx.get_stale_read()
+            || ctx.get_replica_read()
+            || need_check_locks_in_replica_read(ctx)
+        {
+            return None;
+        }
+        let _permit = match &self.shared_semaphore {
+            Some(sem) => match sem.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => return None,
+            },
+            None => None,
+        };
+        if let Err(busy_err) = self.read_pool.check_busy_threshold(
+            Duration::from_millis(ctx.get_busy_threshold_ms() as u64),
+            ctx.get_resource_control_context()
+                .get_resource_group_name()
+                .as_bytes(),
+        ) {
+            let mut pb_error = errorpb::Error::new();
+            pb_error.set_server_is_busy(busy_err);
+            return Some(make_error_response(Error::Region(pb_error)));
+        }
+        if let Some(rm) = &self.resource_ctl {
+            let rc_ctx = ctx.get_resource_control_context();
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                ctx.get_request_source(),
+                rc_ctx.get_override_priority(),
+            ) {
+                if !matches!(
+                    rm.admission_decision(true, &limiter),
+                    resource_control::AdmissionDecision::Allow
+                ) {
+                    return None;
+                }
+            }
+        }
+
+        let begin_at = Instant::now();
+        let (context, data, ranges, mut start_ts) = (
+            req.take_context(),
+            req.take_data(),
+            req.take_ranges().to_vec(),
+            req.get_start_ts(),
+        );
+        let is_cache_enabled = req.get_is_cache_enabled();
+        let cache_match_version = if is_cache_enabled {
+            Some(req.get_cache_if_match_version())
+        } else {
+            None
+        };
+        let paging_size = match req.get_paging_size() {
+            0 => None,
+            i => Some(i),
+        };
+        let max_keys_read = match req.get_max_keys_read() {
+            0 => None,
+            i => Some(i),
+        };
+        let paging_size_bytes = match req.get_paging_size_bytes() {
+            0 => None,
+            i => Some(i),
+        };
+
+        let mut input = CodedInputStream::from_bytes(&data);
+        input.set_recursion_limit(self.recursion_limit);
+        let mut dag = DagRequest::default();
+        if let Err(e) = dag.merge_from(&mut input) {
+            return Some(make_error_response(Error::Other(e.to_string())));
+        }
+        if dag
+            .get_executors()
+            .iter()
+            .any(|e| e.get_tp() == ExecType::TypeIndexLookUp)
+        {
+            return None;
+        }
+        let mut table_scan = false;
+        let mut is_desc_scan = false;
+        if let Some(scan) = dag.get_executors().iter().next() {
+            table_scan = scan.get_tp() == ExecType::TypeTableScan;
+            if table_scan {
+                is_desc_scan = scan.get_tbl_scan().get_desc();
+            } else {
+                is_desc_scan = scan.get_idx_scan().get_desc();
+            }
+        }
+        if start_ts == 0 {
+            start_ts = dag.get_start_ts_fallback();
+        }
+        let req_tag = if table_scan {
+            ReqTag::select
+        } else {
+            ReqTag::index
+        };
+
+        let req_ctx = ReqContext::new(
+            context,
+            ranges,
+            self.max_handle_duration,
+            Some("local".to_owned()),
+            Some(is_desc_scan),
+            start_ts.into(),
+            cache_match_version,
+            self.perf_level,
+            false,
+        );
+        if let Err(e) = self.check_memory_locks(&req_ctx) {
+            return Some(make_error_response(e));
+        }
+        if let Err(e) = req_ctx.deadline.check() {
+            return Some(make_error_response(e.into()));
+        }
+
+        let snap_begin = Instant::now();
+        let snap_ctx = SnapContext {
+            pb_ctx: &req_ctx.context,
+            start_ts: Some(req_ctx.txn_start_ts),
+            allowed_in_flashback: false,
+            deadline: Some(req_ctx.deadline),
+            ..Default::default()
+        };
+        let snapshot = match engine.try_in_memory_snapshot_sync(&snap_ctx) {
+            Some(Ok(snap)) => snap,
+            _ => return None,
+        };
+        let snap_done = Instant::now();
+        let snapshot_wait_time = snap_done.saturating_duration_since(snap_begin);
+
+        let latest_buckets = snapshot.ext().get_buckets();
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > req_ctx.context.buckets_version
+                && req_ctx.context.buckets_version != 0
+            {
+                let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                bucket_not_match.set_version(buckets.version);
+                bucket_not_match.set_keys(buckets.keys.clone().into());
+                let mut err = errorpb::Error::default();
+                err.set_bucket_version_not_match(bucket_not_match);
+                return Some(make_error_response(Error::Region(err)));
+            }
+        }
+        let buckets_version = latest_buckets.as_ref().map_or(0, |b| b.version);
+        if let Err(e) = req_ctx.deadline.check() {
+            return Some(make_error_response(e.into()));
+        }
+
+        let handler_res: Result<Box<dyn RequestHandler>> = if req_ctx.cache_match_version.is_some()
+            && req_ctx.cache_match_version == snapshot.ext().get_data_version()
+        {
+            CachedRequestHandler::builder()(snapshot, &req_ctx)
+        } else {
+            let api_ver = req_ctx.context.get_api_version();
+            let batch_row_limit = self.get_batch_row_limit(false);
+            let quota_limiter = self.quota_limiter.clone();
+            dispatch_api_version!(api_ver, {
+                let data_version = snapshot.ext().get_data_version();
+                let store = SnapshotStore::new(
+                    snapshot,
+                    start_ts.into(),
+                    req_ctx.context.get_isolation_level(),
+                    !req_ctx.context.get_not_fill_cache(),
+                    req_ctx.bypass_locks.clone(),
+                    req_ctx.access_locks.clone(),
+                    is_cache_enabled,
+                );
+                dag::BatchDagHandler::new::<_, API>(
+                    dag,
+                    req_ctx.ranges.clone(),
+                    store,
+                    None::<ExtraSnapStoreAccessor<E>>,
+                    data_version,
+                    req_ctx.deadline,
+                    is_cache_enabled,
+                    batch_row_limit,
+                    false,
+                    paging_size,
+                    max_keys_read,
+                    paging_size_bytes,
+                    quota_limiter,
+                )
+                .map(|h| h.into_boxed())
+            })
+        };
+        let mut handler = match handler_res {
+            Ok(h) => h,
+            Err(e) => return Some(make_error_response(e)),
+        };
+
+        let proc_begin = Instant::now();
+        // Poll the DAG future synchronously up to a bounded number of cooperative
+        // reschedule yields (~1ms each). Any genuinely blocking future or heavy
+        // scan exceeding the budget drops the read-only handler and falls back
+        // to the read pool.
+        let result = Self::poll_cop_future_sync(handler.handle_request(), &req_ctx.deadline)?;
+        let proc_done = Instant::now();
+        let process_time = proc_done.saturating_duration_since(proc_begin);
+        let req_lifetime = proc_done.saturating_duration_since(begin_at);
+
+        let mut exec_summary = ExecSummary::default();
+        handler.collect_scan_summary(&mut exec_summary);
+        let mut storage_stats = Statistics::default();
+        handler.collect_scan_statistics(&mut storage_stats);
+
+        let mut resp: coppb::Response = match result.and_then(|out| {
+            out.into_response()
+                .map_err(|ResponseMaterializationFailure { error, .. }| error)
+        }) {
+            Ok(mut traced) => {
+                let r = traced.consume();
+                let resp_size = r.get_data().len() as u64;
+                COPR_RESP_SIZE.inc_by(resp_size);
+                record_network_out_bytes(resp_size);
+                r
+            }
+            Err(e) => {
+                if let Error::DefaultNotFound(errmsg) = &e {
+                    error!("default not found in coprocessor request processing";
+                        "err" => errmsg,
+                        "reqCtx" => ?&req_ctx,
+                    );
+                }
+                make_error_response(e)
+            }
+        };
+
+        let mut exec_details = kvrpcpb::ExecDetails::default();
+        let mut td = kvrpcpb::TimeDetail::default();
+        td.set_process_wall_time_ms(tikv_util::time::duration_to_ms(process_time));
+        td.set_wait_wall_time_ms(tikv_util::time::duration_to_ms(snapshot_wait_time));
+        td.set_kv_read_wall_time_ms(exec_summary.time_processed_ns as u64 / 1_000_000);
+        exec_details.set_time_detail(td.clone());
+        exec_details.set_scan_detail(storage_stats.scan_detail());
+
+        let mut td_v2 = kvrpcpb::TimeDetailV2::default();
+        td_v2.set_process_wall_time_ns(process_time.as_nanos() as u64);
+        td_v2.set_wait_wall_time_ns(snapshot_wait_time.as_nanos() as u64);
+        td_v2.set_kv_read_wall_time_ns(exec_summary.time_processed_ns as u64);
+
+        let mut detail_v2 = kvrpcpb::ScanDetailV2::default();
+        detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
+        detail_v2.set_processed_versions_size(storage_stats.processed_size as u64);
+        detail_v2.set_total_versions(storage_stats.write.total_op_count() as u64);
+        detail_v2.set_get_snapshot_nanos(snapshot_wait_time.as_nanos() as u64);
+
+        let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
+        exec_details_v2.set_time_detail(td);
+        exec_details_v2.set_time_detail_v2(td_v2);
+        exec_details_v2.set_scan_detail_v2(detail_v2);
+
+        record_logical_read_bytes(storage_stats.processed_size as u64);
+        COPR_REQ_HISTOGRAM_STATIC
+            .get(req_tag)
+            .observe(tikv_util::time::duration_to_sec(req_lifetime));
+        COPR_REQ_HANDLE_TIME_STATIC
+            .get(req_tag)
+            .observe(tikv_util::time::duration_to_sec(process_time));
+
+        resp.set_exec_details(exec_details);
+        resp.set_exec_details_v2(exec_details_v2);
+        resp.set_latest_buckets_version(buckets_version);
+        Some(resp)
+    }
+
+    /// Zero-outer-protobuf counterpart of [`Self::try_handle_unary_request_sync`].
+    /// Returns `None` on any fallback condition (non-DAG, busy/throttled, lease
+    /// miss, paging `range`, region/lock/other error, or heavy scan) so the
+    /// caller falls back to the standard protobuf path.
+    pub fn try_handle_unary_request_sync_fast(
+        &self,
+        engine: &mut E,
+        context: kvrpcpb::Context,
+        req: &crate::server::local::FastCopRequest<'_>,
+    ) -> Option<crate::server::local::FastCopResponse> {
+        if req.tp != REQ_TYPE_DAG
+            || req.ranges.len() > 512
+            || !self.quota_limiter.is_foreground_unlimited()
+            || self.memory_quota.in_use() >= self.memory_quota.capacity()
+        {
+            return None;
+        }
+        if context.get_api_version() == kvrpcpb::ApiVersion::V3
+            || context.get_stale_read()
+            || context.get_replica_read()
+            || need_check_locks_in_replica_read(&context)
+        {
+            return None;
+        }
+        let _permit = match &self.shared_semaphore {
+            Some(sem) => match sem.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => return None,
+            },
+            None => None,
+        };
+        if self
+            .read_pool
+            .check_busy_threshold(
+                Duration::from_millis(context.get_busy_threshold_ms() as u64),
+                context
+                    .get_resource_control_context()
+                    .get_resource_group_name()
+                    .as_bytes(),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(rm) = &self.resource_ctl {
+            let rc_ctx = context.get_resource_control_context();
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                context.get_request_source(),
+                rc_ctx.get_override_priority(),
+            ) {
+                if !matches!(
+                    rm.admission_decision(true, &limiter),
+                    resource_control::AdmissionDecision::Allow
+                ) {
+                    return None;
+                }
+            }
+        }
+
+        let begin_at = Instant::now();
+        let mut input = CodedInputStream::from_bytes(req.data);
+        input.set_recursion_limit(self.recursion_limit);
+        let mut dag = DagRequest::default();
+        if dag.merge_from(&mut input).is_err() {
+            return None;
+        }
+        if dag
+            .get_executors()
+            .iter()
+            .any(|e| e.get_tp() == ExecType::TypeIndexLookUp)
+        {
+            return None;
+        }
+        let mut table_scan = false;
+        let mut is_desc_scan = false;
+        if let Some(scan) = dag.get_executors().iter().next() {
+            table_scan = scan.get_tp() == ExecType::TypeTableScan;
+            if table_scan {
+                is_desc_scan = scan.get_tbl_scan().get_desc();
+            } else {
+                is_desc_scan = scan.get_idx_scan().get_desc();
+            }
+        }
+        let mut start_ts = req.start_ts;
+        if start_ts == 0 {
+            start_ts = dag.get_start_ts_fallback();
+        }
+        let req_tag = if table_scan {
+            ReqTag::select
+        } else {
+            ReqTag::index
+        };
+
+        let mut ranges = Vec::with_capacity(req.ranges.len());
+        for r in req.ranges {
+            let mut kr = coppb::KeyRange::default();
+            kr.set_start(r.start.to_vec());
+            kr.set_end(r.end.to_vec());
+            ranges.push(kr);
+        }
+        let cache_match_version = req.is_cache_enabled.then_some(req.cache_if_match_version);
+        let paging_size = (req.paging_size != 0).then_some(req.paging_size);
+        let max_keys_read = (req.max_keys_read != 0).then_some(req.max_keys_read);
+        let paging_size_bytes = (req.paging_size_bytes != 0).then_some(req.paging_size_bytes);
+
+        let mut req_ctx = ReqContext::new(
+            context,
+            ranges,
+            self.max_handle_duration,
+            None,
+            Some(is_desc_scan),
+            start_ts.into(),
+            cache_match_version,
+            self.perf_level,
+            false,
+        );
+        if self.check_memory_locks(&req_ctx).is_err() || req_ctx.deadline.check().is_err() {
+            return None;
+        }
+
+        let snap_begin = Instant::now();
+        let snap_ctx = SnapContext {
+            pb_ctx: &req_ctx.context,
+            start_ts: Some(req_ctx.txn_start_ts),
+            allowed_in_flashback: false,
+            deadline: Some(req_ctx.deadline),
+            ..Default::default()
+        };
+        let snapshot = match engine.try_in_memory_snapshot_sync(&snap_ctx) {
+            Some(Ok(snap)) => snap,
+            _ => return None,
+        };
+        let snap_done = Instant::now();
+        let snapshot_wait_time = snap_done.saturating_duration_since(snap_begin);
+
+        let latest_buckets = snapshot.ext().get_buckets();
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > req_ctx.context.buckets_version
+                && req_ctx.context.buckets_version != 0
+            {
+                return None;
+            }
+        }
+        let buckets_version = latest_buckets.as_ref().map_or(0, |b| b.version);
+        if req_ctx.deadline.check().is_err() {
+            return None;
+        }
+
+        let handler_res: Result<Box<dyn RequestHandler>> = if req_ctx.cache_match_version.is_some()
+            && req_ctx.cache_match_version == snapshot.ext().get_data_version()
+        {
+            CachedRequestHandler::builder()(snapshot, &req_ctx)
+        } else {
+            let api_ver = req_ctx.context.get_api_version();
+            let batch_row_limit = self.get_batch_row_limit(false);
+            let quota_limiter = self.quota_limiter.clone();
+            let moved_ranges = std::mem::take(&mut Arc::make_mut(&mut req_ctx.0).ranges);
+            dispatch_api_version!(api_ver, {
+                let data_version = snapshot.ext().get_data_version();
+                let store = SnapshotStore::new(
+                    snapshot,
+                    start_ts.into(),
+                    req_ctx.context.get_isolation_level(),
+                    !req_ctx.context.get_not_fill_cache(),
+                    req_ctx.bypass_locks.clone(),
+                    req_ctx.access_locks.clone(),
+                    req.is_cache_enabled,
+                );
+                dag::BatchDagHandler::new::<_, API>(
+                    dag,
+                    moved_ranges,
+                    store,
+                    None::<ExtraSnapStoreAccessor<E>>,
+                    data_version,
+                    req_ctx.deadline,
+                    req.is_cache_enabled,
+                    batch_row_limit,
+                    false,
+                    paging_size,
+                    max_keys_read,
+                    paging_size_bytes,
+                    quota_limiter,
+                )
+                .map(|h| h.into_boxed())
+            })
+        };
+        let mut handler = handler_res.ok()?;
+
+        let proc_begin = Instant::now();
+        let result = Self::poll_cop_future_sync(handler.handle_request(), &req_ctx.deadline)?;
+        let proc_done = Instant::now();
+        let process_time = proc_done.saturating_duration_since(proc_begin);
+        let req_lifetime = proc_done.saturating_duration_since(begin_at);
+
+        let mut exec_summary = ExecSummary::default();
+        handler.collect_scan_summary(&mut exec_summary);
+        let mut storage_stats = Statistics::default();
+        handler.collect_scan_statistics(&mut storage_stats);
+
+        let mut r = result
+            .and_then(|out| {
+                out.into_response()
+                    .map_err(|ResponseMaterializationFailure { error, .. }| error)
+            })
+            .ok()?
+            .consume();
+        if r.has_region_error()
+            || r.has_locked()
+            || !r.get_other_error().is_empty()
+            || r.has_range()
+            || !r.get_batch_responses().is_empty()
+        {
+            return None;
+        }
+        let resp_data = r.take_data();
+        let resp_size = resp_data.len() as u64;
+        COPR_RESP_SIZE.inc_by(resp_size);
+        record_network_out_bytes(resp_size);
+        record_logical_read_bytes(storage_stats.processed_size as u64);
+        COPR_REQ_HISTOGRAM_STATIC
+            .get(req_tag)
+            .observe(tikv_util::time::duration_to_sec(req_lifetime));
+        COPR_REQ_HANDLE_TIME_STATIC
+            .get(req_tag)
+            .observe(tikv_util::time::duration_to_sec(process_time));
+
+        let snap_nanos = snapshot_wait_time.as_nanos() as u64;
+        Some(crate::server::local::FastCopResponse {
+            data: resp_data,
+            is_cache_hit: r.get_is_cache_hit(),
+            can_be_cached: r.get_can_be_cached(),
+            cache_last_version: r.get_cache_last_version(),
+            latest_buckets_version: buckets_version,
+            total_rpc_wall_time_ns: req_lifetime.as_nanos() as u64,
+            process_wall_time_ns: process_time.as_nanos() as u64,
+            wait_wall_time_ns: snap_nanos,
+            kv_read_wall_time_ns: exec_summary.time_processed_ns as u64,
+            get_snapshot_nanos: snap_nanos,
+            total_versions: storage_stats.write.total_op_count() as u64,
+            processed_versions: storage_stats.write.processed_keys as u64,
+            processed_versions_size: storage_stats.processed_size as u64,
+        })
+    }
+
     // All batched coprocessor tasks are prepared up front. Serial execution
     // runs them one at a time within `serial_deadline`, so
     // `ReadPoolHandle::spawn` enqueues only one child at a time; otherwise
