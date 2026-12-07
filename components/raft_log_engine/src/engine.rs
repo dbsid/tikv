@@ -76,20 +76,309 @@ impl Read for ManagedReader {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LOG_PREFETCH_WINDOW: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LOG_PREFETCH_AHEAD: usize = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LOG_PREFETCH_CHUNK: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+const LOG_DONTNEED_MIN_OFFSET: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const RECENT_ROTATED_KEEP: usize = 2;
+
+#[cfg(target_os = "linux")]
+enum PrefetchOp {
+    ReadAhead {
+        file: Arc<fs::File>,
+        start: u64,
+        len: usize,
+        rate_limiter: Option<Arc<IoRateLimiter>>,
+    },
+    SegmentClosed {
+        file: Arc<fs::File>,
+        len: usize,
+    },
+    #[cfg(test)]
+    Sync(std::sync::mpsc::SyncSender<usize>),
+}
+
+#[cfg(target_os = "linux")]
+fn evict_clean_pages(file: &fs::File, len: usize) {
+    use std::os::unix::io::AsRawFd;
+    if let Ok(off_len) = libc::off_t::try_from(len) {
+        if off_len > 0 {
+            unsafe {
+                let _ =
+                    libc::posix_fadvise(file.as_raw_fd(), 0, off_len, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn log_prefetch_sender() -> &'static std::sync::mpsc::SyncSender<PrefetchOp> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<PrefetchOp>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PrefetchOp>(64);
+        if let Err(e) = std::thread::Builder::new()
+            .name("raftlog-prefetch".to_owned())
+            .spawn(move || {
+                use std::{collections::VecDeque, os::unix::fs::FileExt, time::Duration};
+                let mut buf = vec![0u8; LOG_PREFETCH_CHUNK];
+                let mut read_aheads: VecDeque<(
+                    Arc<fs::File>,
+                    u64,
+                    usize,
+                    Option<Arc<IoRateLimiter>>,
+                )> = VecDeque::new();
+                let mut closed_segments: VecDeque<(Arc<fs::File>, usize)> = VecDeque::new();
+                let mut recent_rotated: VecDeque<(Arc<fs::File>, usize)> = VecDeque::new();
+                #[cfg(test)]
+                let mut sync_waiters: Vec<std::sync::mpsc::SyncSender<usize>> = Vec::new();
+                #[cfg(test)]
+                let mut read_bytes_total: usize = 0;
+
+                let enqueue = |op: PrefetchOp,
+                               read_aheads: &mut VecDeque<_>,
+                               closed_segments: &mut VecDeque<_>,
+                               #[cfg(test)] sync_waiters: &mut Vec<
+                    std::sync::mpsc::SyncSender<usize>,
+                >| {
+                    match op {
+                        PrefetchOp::ReadAhead {
+                            file,
+                            start,
+                            len,
+                            rate_limiter,
+                        } => read_aheads.push_back((file, start, len, rate_limiter)),
+                        PrefetchOp::SegmentClosed { file, len } => {
+                            closed_segments.push_back((file, len));
+                        }
+                        #[cfg(test)]
+                        PrefetchOp::Sync(done) => sync_waiters.push(done),
+                    }
+                };
+
+                loop {
+                    if read_aheads.is_empty() && closed_segments.is_empty() {
+                        #[cfg(test)]
+                        for done in sync_waiters.drain(..) {
+                            let _ = done.send(read_bytes_total);
+                        }
+                        if recent_rotated.is_empty() {
+                            match rx.recv() {
+                                Ok(op) => enqueue(
+                                    op,
+                                    &mut read_aheads,
+                                    &mut closed_segments,
+                                    #[cfg(test)]
+                                    &mut sync_waiters,
+                                ),
+                                Err(_) => break,
+                            }
+                        } else {
+                            match rx.recv_timeout(Duration::from_secs(5)) {
+                                Ok(op) => enqueue(
+                                    op,
+                                    &mut read_aheads,
+                                    &mut closed_segments,
+                                    #[cfg(test)]
+                                    &mut sync_waiters,
+                                ),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    // Idle period: evict and release retained handles so fds do
+                                    // not stay open indefinitely after traffic stops.
+                                    while let Some((file, len)) = recent_rotated.pop_front() {
+                                        evict_clean_pages(&file, len);
+                                    }
+                                    continue;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+
+                    // Drain all queued ops so urgent ReadAhead always takes priority over
+                    // SegmentClosed eviction.
+                    while let Ok(op) = rx.try_recv() {
+                        enqueue(
+                            op,
+                            &mut read_aheads,
+                            &mut closed_segments,
+                            #[cfg(test)]
+                            &mut sync_waiters,
+                        );
+                    }
+
+                    if let Some((file, mut off, mut rem, rate_limiter)) = read_aheads.pop_front() {
+                        while rem > 0 {
+                            let mut n = rem.min(buf.len());
+                            if let Some(ref limiter) = rate_limiter {
+                                n = limiter.request(IoType::ForegroundWrite, IoOp::Read, n);
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                            match file.read_at(&mut buf[..n], off) {
+                                Ok(0) => break,
+                                Ok(read_n) => {
+                                    off = off.saturating_add(read_n as u64);
+                                    rem = rem.saturating_sub(read_n);
+                                    #[cfg(test)]
+                                    {
+                                        read_bytes_total = read_bytes_total.saturating_add(read_n);
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some((file, len)) = closed_segments.pop_front() {
+                        recent_rotated.push_back((file, len));
+                        // Keep the most recently rotated segments warm for lagging followers or
+                        // rewrite passes, evicting clean pages once a segment ages out.
+                        while recent_rotated.len() > RECENT_ROTATED_KEEP {
+                            if let Some((old_file, old_len)) = recent_rotated.pop_front() {
+                                evict_clean_pages(&old_file, old_len);
+                            }
+                        }
+                    }
+                }
+            })
+        {
+            warn!("failed to spawn raftlog-prefetch worker thread"; "err" => ?e);
+        }
+        tx
+    })
+}
+
+/// Populates the Linux page cache ahead of unaligned `pwrite` calls into
+/// recycled `.raftlog` files using an off-thread `pread` worker (avoiding both
+/// synchronous page read-modify-write stalls and `posix_fadvise(WILLNEED)`
+/// readahead caps on older/64 KiB-page kernels), and releases clean pages of
+/// aged rotated segments so dead raft logs do not evict RocksDB SST pages.
+#[cfg(target_os = "linux")]
+struct LogPrefetcher {
+    file: Arc<fs::File>,
+    file_size: usize,
+    offset: usize,
+    prefetched_until: usize,
+    rate_limiter: Option<Arc<IoRateLimiter>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LogPrefetcher {
+    fn open(
+        path: &Path,
+        file_size: usize,
+        rate_limiter: Option<Arc<IoRateLimiter>>,
+    ) -> Option<Self> {
+        let file = Arc::new(fs::File::open(path).ok()?);
+        Some(Self {
+            file,
+            file_size,
+            offset: 0,
+            prefetched_until: 0,
+            rate_limiter,
+        })
+    }
+
+    #[inline]
+    fn prefetch_if_needed(&mut self, write_len: usize) {
+        if self.prefetched_until >= self.file_size {
+            return;
+        }
+        let end = self.offset.saturating_add(write_len);
+        let trigger = end.saturating_add(LOG_PREFETCH_AHEAD);
+        if trigger < self.prefetched_until {
+            return;
+        }
+        // For writes covering at least a full prefetch window, start prefetching
+        // ahead of `end` rather than racing `pread` against the immediate `pwrite`.
+        let mut start = if write_len >= LOG_PREFETCH_WINDOW {
+            self.prefetched_until.max(end)
+        } else {
+            self.prefetched_until.max(self.offset)
+        };
+        if start >= self.file_size {
+            self.prefetched_until = self.file_size;
+            return;
+        }
+        let target = trigger.min(self.file_size);
+        while start < target {
+            let len = LOG_PREFETCH_WINDOW.min(self.file_size - start);
+            if log_prefetch_sender()
+                .try_send(PrefetchOp::ReadAhead {
+                    file: Arc::clone(&self.file),
+                    start: start as u64,
+                    len,
+                    rate_limiter: self.rate_limiter.clone(),
+                })
+                .is_err()
+            {
+                break;
+            }
+            start = start.saturating_add(len);
+            self.prefetched_until = start;
+        }
+    }
+
+    #[inline]
+    fn on_seek(&mut self, new_offset: usize) {
+        let rewound = new_offset < self.offset;
+        self.offset = new_offset;
+        if rewound || new_offset >= self.prefetched_until {
+            self.prefetched_until = new_offset;
+            self.prefetch_if_needed(0);
+        }
+    }
+
+    #[inline]
+    fn on_truncate(&mut self, offset: usize) {
+        self.offset = offset;
+        self.file_size = self.file_size.min(offset);
+        self.prefetched_until = self.prefetched_until.min(self.file_size);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LogPrefetcher {
+    fn drop(&mut self) {
+        if self.offset >= LOG_DONTNEED_MIN_OFFSET {
+            let _ = log_prefetch_sender().try_send(PrefetchOp::SegmentClosed {
+                file: Arc::clone(&self.file),
+                len: self.offset,
+            });
+        }
+    }
+}
+
 pub struct ManagedWriter {
     inner: Either<
         <DefaultFileSystem as FileSystem>::Writer,
         EncrypterWriter<<DefaultFileSystem as FileSystem>::Writer>,
     >,
     rate_limiter: Option<Arc<IoRateLimiter>>,
+    #[cfg(target_os = "linux")]
+    prefetcher: Option<LogPrefetcher>,
 }
 
 impl Seek for ManagedWriter {
     fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
-        match self.inner.as_mut() {
+        let new_pos = match self.inner.as_mut() {
             Either::Left(writer) => writer.seek(pos),
             Either::Right(writer) => writer.seek(pos),
+        }?;
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut prefetcher) = self.prefetcher {
+            prefetcher.on_seek(new_pos as usize);
         }
+        Ok(new_pos)
     }
 }
 
@@ -100,10 +389,19 @@ impl Write for ManagedWriter {
             let io_type = file_system::get_io_type();
             size = limiter.request(io_type, IoOp::Write, size);
         }
-        match self.inner.as_mut() {
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut prefetcher) = self.prefetcher {
+            prefetcher.prefetch_if_needed(size);
+        }
+        let n = match self.inner.as_mut() {
             Either::Left(writer) => writer.write(&buf[..size]),
             Either::Right(writer) => writer.write(&buf[..size]),
+        }?;
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut prefetcher) = self.prefetcher {
+            prefetcher.offset = prefetcher.offset.saturating_add(n);
         }
+        Ok(n)
     }
 
     fn flush(&mut self) -> IoResult<()> {
@@ -113,11 +411,27 @@ impl Write for ManagedWriter {
 
 impl WriteExt for ManagedWriter {
     fn truncate(&mut self, offset: usize) -> IoResult<()> {
-        self.seek(SeekFrom::Start(offset as u64))?;
+        // Seek `self.inner` directly rather than `self.seek` so truncating does
+        // not trigger `prefetcher.on_seek` to read-ahead the tail about to be
+        // discarded.
+        let pos = SeekFrom::Start(offset as u64);
         match self.inner.as_mut() {
+            Either::Left(writer) => writer.seek(pos)?,
+            Either::Right(writer) => writer.seek(pos)?,
+        };
+        let r = match self.inner.as_mut() {
             Either::Left(writer) => writer.truncate(offset),
             Either::Right(writer) => writer.inner_mut().truncate(offset),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut prefetcher) = self.prefetcher {
+            if r.is_ok() {
+                prefetcher.on_truncate(offset);
+            } else {
+                prefetcher.offset = offset;
+            }
         }
+        r
     }
 
     fn allocate(&mut self, offset: usize, size: usize) -> IoResult<()> {
@@ -282,22 +596,24 @@ impl FileSystem for ManagedFileSystem {
 
     fn new_writer(&self, handle: Arc<Self::Handle>) -> IoResult<Self::Writer> {
         let base_writer = self.base_file_system.new_writer(handle.base.clone())?;
-
-        if let Some(ref key_manager) = self.key_manager {
-            Ok(ManagedWriter {
-                inner: Either::Right(key_manager.open_file_with_writer(
-                    &handle.path,
-                    base_writer,
-                    false,
-                )?),
-                rate_limiter: self.rate_limiter.clone(),
-            })
+        let inner = if let Some(ref key_manager) = self.key_manager {
+            Either::Right(key_manager.open_file_with_writer(&handle.path, base_writer, false)?)
         } else {
-            Ok(ManagedWriter {
-                inner: Either::Left(base_writer),
-                rate_limiter: self.rate_limiter.clone(),
-            })
-        }
+            Either::Left(base_writer)
+        };
+        #[cfg(target_os = "linux")]
+        let prefetcher = handle
+            .base
+            .file_size()
+            .ok()
+            .and_then(|sz| LogPrefetcher::open(&handle.path, sz, self.rate_limiter.clone()));
+
+        Ok(ManagedWriter {
+            inner,
+            rate_limiter: self.rate_limiter.clone(),
+            #[cfg(target_os = "linux")]
+            prefetcher,
+        })
     }
 }
 
@@ -869,5 +1185,78 @@ mod tests {
         for cf in ALL_CFS {
             assert!(matches!(engine.get_flushed_index(2, cf), Ok(Some(5))));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_prefetch_worker() -> usize {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        log_prefetch_sender().send(PrefetchOp::Sync(tx)).unwrap();
+        rx.recv().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_log_prefetcher_pread_seek_large_write_and_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recycled.raftlog");
+        let total = LOG_PREFETCH_WINDOW * 3 + 512 * 1024;
+        fs::write(&path, vec![0xABu8; total]).unwrap();
+
+        let before = sync_prefetch_worker();
+
+        // Opening does not eagerly read at offset 0 (avoids wasted read on
+        // reopen-at-EOF).
+        let mut p = LogPrefetcher::open(&path, total, None).unwrap();
+        assert_eq!(p.prefetched_until, 0);
+        assert_eq!(sync_prefetch_worker(), before);
+
+        // First write or seek(0) schedules the initial 4 MiB window.
+        p.on_seek(0);
+        assert_eq!(p.prefetched_until, LOG_PREFETCH_WINDOW);
+        let after_first = sync_prefetch_worker();
+        assert!(after_first - before >= LOG_PREFETCH_WINDOW);
+
+        // Large write (>= LOG_PREFETCH_WINDOW) skips racing the overwritten range
+        // and prefetches ahead of `end`.
+        let large_write = LOG_PREFETCH_WINDOW + LOG_PREFETCH_AHEAD;
+        p.prefetch_if_needed(large_write);
+        assert_eq!(p.prefetched_until, large_write + LOG_PREFETCH_WINDOW);
+        let after_large = sync_prefetch_worker();
+        assert!(after_large - after_first >= LOG_PREFETCH_WINDOW);
+
+        // Rewind seek resets and re-prefetches cleanly.
+        p.offset = large_write;
+        p.on_seek(0);
+        assert_eq!(p.offset, 0);
+        assert_eq!(p.prefetched_until, LOG_PREFETCH_WINDOW);
+
+        // Truncate clamps size and prefetched_until.
+        p.on_truncate(1024);
+        assert_eq!(p.file_size, 1024);
+        assert_eq!(p.prefetched_until, 1024);
+        drop(p);
+        let _ = sync_prefetch_worker();
+
+        // ManagedWriter: verify seek-to-EOF does not waste pread and truncate does not
+        // enqueue spurious readahead into the discarded tail.
+        let mfs = ManagedFileSystem::new(None, None);
+        let path2 = dir.path().join("managed.raftlog");
+        let size2 = LOG_PREFETCH_WINDOW + 1024 * 1024;
+        fs::write(&path2, vec![0xCDu8; size2]).unwrap();
+        let handle = Arc::new(mfs.open(&path2, Permission::ReadWrite).unwrap());
+        let mut writer = mfs.new_writer(handle).unwrap();
+
+        let b0 = sync_prefetch_worker();
+        writer.seek(SeekFrom::Start(size2 as u64)).unwrap();
+        assert_eq!(sync_prefetch_worker(), b0);
+
+        // Truncate backward must NOT enqueue a ReadAhead of the truncated tail.
+        writer.truncate(4096).unwrap();
+        assert_eq!(sync_prefetch_worker(), b0);
+        assert_eq!(writer.prefetcher.as_ref().unwrap().file_size, 4096);
+        assert_eq!(writer.prefetcher.as_ref().unwrap().prefetched_until, 4096);
+        assert_eq!(writer.write(&[1u8; 16]).unwrap(), 16);
+        drop(writer);
+        let _ = sync_prefetch_worker();
     }
 }
