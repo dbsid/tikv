@@ -261,6 +261,14 @@ impl<C: LocalReadRouter<RocksEngine>> LocalReadRouter<RocksEngine> for SimulateT
         self.ch.read(ctx, req, cb)
     }
 
+    fn try_read_local_snap_fast(
+        &mut self,
+        read_id: Option<raftstore::store::ThreadReadId>,
+        req: &raftstore::router::LocalSnapRequest,
+    ) -> Option<raftstore::store::RegionSnapshot<RocksSnapshot>> {
+        self.ch.try_read_local_snap_fast(read_id, req)
+    }
+
     fn release_snapshot_cache(&mut self) {
         self.ch.release_snapshot_cache()
     }
