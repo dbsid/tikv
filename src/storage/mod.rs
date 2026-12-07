@@ -929,9 +929,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
         }
         if let Err(
-            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
-                mvcc::Error(box mvcc::ErrorInner::DefaultNotFound { .. }),
-            )))),
+            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
+                box mvcc::ErrorInner::DefaultNotFound { .. },
+            ))))),
         ) = &result
         {
             error!("default not found in storage get";
@@ -945,9 +945,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         SCHED_PROCESSING_READ_HISTOGRAM_STATIC
             .get(CMD)
             .observe(duration_to_sec(process_wall_time));
-        SCHED_HISTOGRAM_VEC_STATIC
-            .get(CMD)
-            .observe(duration_to_sec(now.saturating_duration_since(stage_begin_ts)));
+        SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
+            now.saturating_duration_since(stage_begin_ts),
+        ));
         let latency_stats = StageLatencyStats::from_durations(
             Duration::ZERO,
             snapshot_wait_time,
@@ -1794,9 +1794,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 .observe(pairs.len() as f64);
         }
         if let Err(
-            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
-                mvcc::Error(box mvcc::ErrorInner::DefaultNotFound { .. }),
-            )))),
+            e @ Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
+                box mvcc::ErrorInner::DefaultNotFound { .. },
+            ))))),
         ) = &result
         {
             error!("default not found in storage batch_get";
@@ -1810,16 +1810,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         SCHED_PROCESSING_READ_HISTOGRAM_STATIC
             .get(CMD)
             .observe(duration_to_sec(process_wall_time));
-        SCHED_HISTOGRAM_VEC_STATIC
-            .get(CMD)
-            .observe(duration_to_sec(now.saturating_duration_since(stage_begin_ts)));
+        SCHED_HISTOGRAM_VEC_STATIC.get(CMD).observe(duration_to_sec(
+            now.saturating_duration_since(stage_begin_ts),
+        ));
         let latency_stats = StageLatencyStats::from_durations(
             Duration::ZERO,
             snapshot_wait_time,
             snapshot_wait_time,
             process_wall_time,
         );
-        Some(result.map(|v| (v, KvGetStatistics { stats, latency_stats })))
+        Some(result.map(|v| {
+            (
+                v,
+                KvGetStatistics {
+                    stats,
+                    latency_stats,
+                },
+            )
+        }))
     }
 
     /// Scan keys in [`start_key`, `end_key`) up to `limit` keys from the
@@ -1939,6 +1947,19 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .get(CMD)
                         .unlocked
                         .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                } else if ctx.get_isolation_level() == IsolationLevel::Rc
+                    && concurrency_manager.has_one_pc_locks()
+                {
+                    concurrency_manager
+                        .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
+                            txn_types::check_ts_conflict_rc_one_pc(
+                                lock,
+                                key,
+                                start_ts,
+                                &bypass_locks,
+                            )
+                        })
+                        .map_err(txn::Error::from_mvcc)?;
                 }
 
                 let mut snap_ctx = SnapContext {
@@ -2326,6 +2347,43 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
         self.sched
             .try_acquire_pessimistic_lock_sync(&mut self.engine, cmd, fallback_on_err)
+    }
+
+    /// Tries to submit an optimistic 1PC `Prewrite` with synchronous latch/MVCC
+    /// preparation and non-blocking async-apply completion.
+    pub fn try_prewrite_one_pc_async(
+        &mut self,
+        cmd: crate::storage::txn::commands::Prewrite,
+        expected_prev_commit_ts: Option<TimeStamp>,
+        on_done: impl FnOnce(Option<crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome>)
+        + Send
+        + 'static,
+    ) -> crate::storage::txn::scheduler::SyncPrewriteOnePcStart {
+        fail_point!("storage_drop_message", |_| {
+            crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback
+        });
+        let keys = cmd.mutations.iter().map(|m| m.key().as_encoded());
+        if Self::check_api_version(
+            self.api_version,
+            cmd.ctx.api_version,
+            CommandKind::prewrite,
+            keys,
+        )
+        .is_err()
+        {
+            return crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback;
+        }
+        for m in &cmd.mutations {
+            if m.key().as_encoded().len() > self.max_key_size {
+                return crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback;
+            }
+        }
+        self.sched.try_prewrite_one_pc_async(
+            &mut self.engine,
+            cmd,
+            expected_prev_commit_ts,
+            on_done,
+        )
     }
 
     // The entry point of the raw atomic command scheduler.
@@ -3953,6 +4011,14 @@ fn prepare_snap_ctx<'a>(
             .get(cmd)
             .unlocked
             .observe(begin_instant.saturating_elapsed().as_secs_f64());
+    } else if isolation_level == IsolationLevel::Rc && concurrency_manager.has_one_pc_locks() {
+        for key in keys.clone() {
+            concurrency_manager
+                .read_key_check(key, |lock| {
+                    txn_types::check_ts_conflict_rc_one_pc(lock, key, start_ts, bypass_locks)
+                })
+                .map_err(txn::Error::from_mvcc)?;
+        }
     }
 
     let mut snap_ctx = SnapContext {

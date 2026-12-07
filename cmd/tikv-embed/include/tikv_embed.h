@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define TIKV_EMBED_ABI_VERSION 2
+#define TIKV_EMBED_ABI_VERSION 3
 
 // Returns the compiled C ABI version (TIKV_EMBED_ABI_VERSION). Callers should
 // assert this matches their headers before registering callbacks or issuing
@@ -39,6 +39,8 @@ uint64_t tikv_embed_store_id(void);
 
 #define TIKV_EMBED_PENDING 7
 #define TIKV_EMBED_WOULD_BLOCK 8
+#define TIKV_EMBED_WRITE_CONFLICT 9
+#define TIKV_EMBED_PREWRITE_OK 10
 
 #define TIKV_EMBED_PESS_RES_EMPTY 0
 #define TIKV_EMBED_PESS_RES_VALUE 1
@@ -46,15 +48,16 @@ uint64_t tikv_embed_store_id(void);
 #define TIKV_EMBED_PESS_RES_LOCKED_WITH_CONFLICT 3
 
 // Flat scalar request context for zero-protobuf synchronous Get / BatchGet /
-// PessimisticLock / Coprocessor. Contains only scalar fields so callers passing
-// &ctx across cgo never embed Go pointers inside a C struct.
+// PessimisticLock / Coprocessor / Prewrite. Contains only scalar fields so
+// callers passing &ctx across cgo never embed Go pointers inside a C struct.
 //
 // Invariants:
 // - resolved_locks_len must be <= 4 (larger values return TIKV_EMBED_WOULD_BLOCK).
 // - Context fields not represented here (such as committed_locks, stale_read,
-//   replica_read, resource_group_tag, trace_id, source_stmt, or penalty) are
-//   not supported on the zero-protobuf fast path; callers must fall back to
-//   tikv_embed_submit when any of them are set.
+//   replica_read, resource_group_tag, trace_id, source_stmt, txn_source,
+//   disk_full_opt, or is_retry_request) are not supported on the zero-protobuf
+//   fast path; callers must fall back to tikv_embed_submit when any of them
+//   are set.
 // - out_buf must not alias any input buffer.
 typedef struct {
   uint64_t region_id;
@@ -70,6 +73,8 @@ typedef struct {
   uint64_t buckets_version;
   uint64_t task_id;
   uint64_t resolved_locks[4];
+  double penalty_total_cpu_time_ms;
+  double penalty_write_bytes;
   int32_t priority;
   int32_t isolation_level;
   int32_t api_version;
@@ -215,6 +220,50 @@ int32_t tikv_embed_cop_sync(
     size_t range_count, uint64_t start_ts, uint8_t is_cache_enabled,
     uint64_t cache_if_match_version, uint64_t paging_size,
     uint64_t max_keys_read, uint64_t paging_size_bytes, uint8_t *out_buf,
+    size_t out_cap, size_t *out_len, uint8_t **heap_out,
+    tikv_embed_sync_meta_t *meta_out);
+
+// Zero-protobuf optimistic 1PC Prewrite with optional bounded synchronous wait
+// (`wait_us` microseconds). Performs latch acquire, snapshot, MVCC processing,
+// and Raft submission on the calling thread.
+//
+// Wire formats:
+// - `mutations_buf` encodes `mutation_count` (> 0, with unique keys) packed
+//   entries of:
+//   [i32 LE op][i32 LE assertion][u32 LE key_len][u32 LE val_len][key][val].
+// - `primary_len` must be > 0 (returns `TIKV_EMBED_BAD_REQUEST` if empty or if
+//   `mutations_buf` contains duplicate keys).
+// - On `TIKV_EMBED_WRITE_CONFLICT`, `out_buf` / `*heap_out` holds:
+//   [u64 LE start_ts][u64 LE conflict_ts][u64 LE conflict_commit_ts]
+//   [i32 LE reason][u32 LE key_len][u32 LE primary_len][key][primary].
+// - If `wait_us > 0`, waits up to `wait_us` on a condition variable for Raft
+//   commit/apply and returns `TIKV_EMBED_OK` / `TIKV_EMBED_WRITE_CONFLICT` /
+//   `TIKV_EMBED_WOULD_BLOCK` directly without invoking the completion callback.
+// - If it does not finish within `wait_us` (or `wait_us == 0`), returns
+//   `TIKV_EMBED_PENDING` and delivers completion via `tikv_embed_set_done_v2`
+//   with `TIKV_EMBED_PREWRITE_OK` (64-byte payload of 8 x uint64 LE:
+//   commit_ts, total_rpc_wall_time_ns, process_wall_time_ns, wait_wall_time_ns,
+//   get_snapshot_nanos, total_versions, processed_versions,
+//   processed_versions_size) or `TIKV_EMBED_WOULD_BLOCK`. Any other immediate
+//   return code means the callback will NOT be invoked.
+//
+// `expected_prev_commit_ts` contract:
+// - When non-zero (`mutation_count` must be 1), TiKV verifies that the latest
+//   effective write on the key is a valid (non-GC-fenced) Put whose commit_ts
+//   equals `expected_prev_commit_ts`, returning `TIKV_EMBED_WRITE_CONFLICT`
+//   otherwise. Standard protobuf `kvrpcpb.PrewriteRequest` has NO equivalent
+//   field; if this call returns `TIKV_EMBED_WOULD_BLOCK` while
+//   `expected_prev_commit_ts != 0`, the caller MUST NOT blindly fall back to
+//   protobuf Prewrite without re-reading and re-verifying the key first.
+int32_t tikv_embed_prewrite_submit(
+    uint64_t token, uint64_t wait_us, const tikv_embed_ctx_t *ctx,
+    const uint8_t *request_source, size_t request_source_len,
+    const uint8_t *resource_group_name, size_t resource_group_name_len,
+    const uint8_t *mutations_buf, size_t mutations_len, size_t mutation_count,
+    const uint8_t *primary, size_t primary_len, uint64_t start_version,
+    uint64_t lock_ttl, uint64_t txn_size, uint64_t min_commit_ts,
+    uint64_t max_commit_ts, uint64_t expected_prev_commit_ts,
+    int32_t assertion_level, uint8_t skip_constraint_check, uint8_t *out_buf,
     size_t out_cap, size_t *out_len, uint8_t **heap_out,
     tikv_embed_sync_meta_t *meta_out);
 

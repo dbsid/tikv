@@ -524,6 +524,15 @@ impl ConcurrencyManager {
         unsafe { tikv_util::memory::vec_transmute(result) }
     }
 
+    /// Returns whether any in-memory 1PC lock (`use_one_pc == true`) is
+    /// currently installed in the lock table. Uses Acquire/Release ordering
+    /// with `KeyHandleGuard` lock updates so `Rc` readers executing after a
+    /// 1PC commit response cannot miss an active in-memory 1PC lock.
+    #[inline]
+    pub fn has_one_pc_locks(&self) -> bool {
+        self.lock_table.has_one_pc_locks()
+    }
+
     /// Checks if there is a memory lock of the key which blocks the read.
     /// The given `check_fn` should return false iff the lock passed in
     /// blocks the read.
@@ -1189,5 +1198,65 @@ mod tests {
         // PD TSO jumps from 100 to 300
         cm.update_max_ts(TimeStamp::new(300), "test_source".to_string())
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_has_one_pc_locks() {
+        let cm = ConcurrencyManager::new_for_test(10.into());
+        assert!(!cm.has_one_pc_locks());
+
+        let k1 = Key::from_raw(b"k1");
+        let k2 = Key::from_raw(b"k2");
+        let g1 = cm.lock_key(&k1).await;
+        assert!(!cm.has_one_pc_locks());
+
+        // Non-1PC lock does not flip has_one_pc_locks.
+        g1.with_lock(|l| {
+            *l = Some(Lock::new(
+                txn_types::LockType::Put,
+                b"k1".to_vec(),
+                10.into(),
+                100,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+                false,
+            ));
+        });
+        assert!(!cm.has_one_pc_locks());
+
+        // Flipping to use_one_pc = true increments; panic inside with_lock still syncs.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            g1.with_lock(|l| {
+                l.as_mut().unwrap().use_one_pc = true;
+                panic!("simulated panic after mutating lock");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(cm.has_one_pc_locks());
+
+        let g2 = cm.lock_key(&k2).await;
+        g2.with_lock(|l| {
+            let mut lock = Lock::new(
+                txn_types::LockType::Put,
+                b"k2".to_vec(),
+                12.into(),
+                100,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+                false,
+            );
+            lock.use_one_pc = true;
+            *l = Some(lock);
+        });
+        assert!(cm.has_one_pc_locks());
+
+        drop(g1);
+        assert!(cm.has_one_pc_locks());
+        drop(g2);
+        assert!(!cm.has_one_pc_locks());
     }
 }

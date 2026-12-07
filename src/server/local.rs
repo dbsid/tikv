@@ -46,6 +46,8 @@ pub struct FastContext<'a> {
     pub buckets_version: u64,
     pub task_id: u64,
     pub resolved_locks: [u64; 4],
+    pub penalty_total_cpu_time_ms: f64,
+    pub penalty_write_bytes: f64,
     pub priority: i32,
     pub isolation_level: i32,
     pub api_version: i32,
@@ -113,7 +115,8 @@ pub struct FastBatchGetResponse {
     pub processed_versions_size: u64,
 }
 
-/// Flat single-key `PessimisticLock` request for zero-protobuf synchronous execution.
+/// Flat single-key `PessimisticLock` request for zero-protobuf synchronous
+/// execution.
 #[derive(Clone, Copy, Debug)]
 pub struct FastPessLockRequest<'a> {
     pub ctx: FastContext<'a>,
@@ -144,7 +147,8 @@ pub enum FastPessLockKeyResult {
     },
 }
 
-/// Flat single-key `PessimisticLock` response from zero-protobuf synchronous execution.
+/// Flat single-key `PessimisticLock` response from zero-protobuf synchronous
+/// execution.
 #[derive(Debug)]
 pub struct FastPessLockResponse {
     pub key_result: FastPessLockKeyResult,
@@ -163,7 +167,8 @@ pub struct FastPessLockKey<'a> {
     pub should_not_exist: bool,
 }
 
-/// Flat multi-key exclusive `PessimisticLock` request for zero-protobuf synchronous execution.
+/// Flat multi-key exclusive `PessimisticLock` request for zero-protobuf
+/// synchronous execution.
 #[derive(Clone, Copy, Debug)]
 pub struct FastPessLockBatchRequest<'a> {
     pub ctx: FastContext<'a>,
@@ -181,7 +186,8 @@ pub struct FastPessLockBatchRequest<'a> {
     pub lock_only_if_exists: bool,
 }
 
-/// Flat multi-key `PessimisticLock` response from zero-protobuf synchronous execution.
+/// Flat multi-key `PessimisticLock` response from zero-protobuf synchronous
+/// execution.
 #[derive(Debug)]
 pub struct FastPessLockBatchResponse {
     pub results: Vec<FastPessLockKeyResult>,
@@ -200,7 +206,8 @@ pub struct FastCopRange<'a> {
     pub end: &'a [u8],
 }
 
-/// Flat unary DAG `Coprocessor` request for zero-protobuf synchronous execution.
+/// Flat unary DAG `Coprocessor` request for zero-protobuf synchronous
+/// execution.
 #[derive(Clone, Copy, Debug)]
 pub struct FastCopRequest<'a> {
     pub ctx: FastContext<'a>,
@@ -215,7 +222,8 @@ pub struct FastCopRequest<'a> {
     pub paging_size_bytes: u64,
 }
 
-/// Flat unary DAG `Coprocessor` response from zero-protobuf synchronous execution.
+/// Flat unary DAG `Coprocessor` response from zero-protobuf synchronous
+/// execution.
 #[derive(Debug)]
 pub struct FastCopResponse {
     pub data: Vec<u8>,
@@ -233,6 +241,76 @@ pub struct FastCopResponse {
     pub processed_versions_size: u64,
 }
 
+/// One mutation entry for a zero-protobuf synchronous optimistic 1PC
+/// `Prewrite`.
+#[derive(Clone, Copy, Debug)]
+pub struct FastPrewriteMutation<'a> {
+    pub op: i32,
+    pub assertion: i32,
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// Flat optimistic 1PC `Prewrite` request for zero-protobuf synchronous
+/// execution.
+#[derive(Clone, Copy, Debug)]
+pub struct FastPrewriteRequest<'a> {
+    pub ctx: FastContext<'a>,
+    pub mutations: &'a [FastPrewriteMutation<'a>],
+    pub primary: &'a [u8],
+    pub start_version: u64,
+    pub lock_ttl: u64,
+    pub txn_size: u64,
+    pub min_commit_ts: u64,
+    pub max_commit_ts: u64,
+    pub expected_prev_commit_ts: u64,
+    pub assertion_level: i32,
+    pub skip_constraint_check: bool,
+}
+
+/// Outcome of a zero-protobuf synchronous optimistic 1PC `Prewrite`.
+#[derive(Debug)]
+pub enum FastPrewriteOutcome {
+    Committed {
+        one_pc_commit_ts: u64,
+    },
+    WriteConflict {
+        start_ts: u64,
+        conflict_ts: u64,
+        conflict_commit_ts: u64,
+        reason: i32,
+        key: Vec<u8>,
+        primary: Vec<u8>,
+    },
+}
+
+/// Flat optimistic 1PC `Prewrite` response from zero-protobuf synchronous
+/// execution.
+#[derive(Debug)]
+pub struct FastPrewriteResponse {
+    pub outcome: FastPrewriteOutcome,
+    pub total_rpc_wall_time_ns: u64,
+    pub process_wall_time_ns: u64,
+    pub wait_wall_time_ns: u64,
+    pub get_snapshot_nanos: u64,
+    pub total_versions: u64,
+    pub processed_versions: u64,
+    pub processed_versions_size: u64,
+}
+
+/// Immediate return status of [`try_prewrite_submit_fast`].
+pub enum FastPrewriteSubmit {
+    /// Completed immediately on the calling thread (e.g., write conflict or
+    /// validation error). The completion callback is NOT called.
+    Immediate(Result<FastPrewriteResponse, Error>),
+    /// Submitted to Raft; the caller must drive the returned future (after
+    /// releasing any thread-local service borrows). The completion callback
+    /// will be invoked exactly once.
+    Pending(BoxFuture<'static, ()>),
+    /// Ineligible before proposing; the completion callback is NOT called.
+    Fallback,
+}
+
 /// A KV service that can execute batch commands in process.
 ///
 /// Implementations are `Send` but not necessarily `Sync`; every calling thread
@@ -246,7 +324,8 @@ pub trait LocalKvService: Send {
 
     /// Tries to execute one batch command request synchronously on the calling
     /// thread without spawning onto TiKV thread pools. Returns `None` if the
-    /// request must fall back to the asynchronous [`LocalKvService::call`] path.
+    /// request must fall back to the asynchronous [`LocalKvService::call`]
+    /// path.
     fn try_call_sync(
         &mut self,
         _req: BatchCommandsRequestRequest,
@@ -295,6 +374,16 @@ pub trait LocalKvService: Send {
         _req: FastCopRequest<'_>,
     ) -> Option<Result<FastCopResponse, Error>> {
         None
+    }
+
+    /// Tries to submit an optimistic 1PC `Prewrite` with synchronous
+    /// preparation and non-blocking async-apply completion.
+    fn try_prewrite_submit_fast(
+        &mut self,
+        _req: FastPrewriteRequest<'_>,
+        _on_done: Box<dyn FnOnce(Option<FastPrewriteResponse>) + Send>,
+    ) -> FastPrewriteSubmit {
+        FastPrewriteSubmit::Fallback
     }
 
     /// Clones the service for use on another thread.
@@ -406,6 +495,16 @@ pub fn try_pessimistic_lock_batch_sync_fast(
 /// synchronously without outer protobuf encoding.
 pub fn try_cop_sync_fast(req: FastCopRequest<'_>) -> Option<Result<FastCopResponse, Error>> {
     with_service_mut(|s| s.try_cop_sync_fast(req)).flatten()
+}
+
+/// Tries to submit an optimistic 1PC `Prewrite` without protobuf encoding or
+/// blocking the calling thread on Raft commit/apply.
+pub fn try_prewrite_submit_fast(
+    req: FastPrewriteRequest<'_>,
+    on_done: Box<dyn FnOnce(Option<FastPrewriteResponse>) + Send>,
+) -> FastPrewriteSubmit {
+    with_service_mut(|s| s.try_prewrite_submit_fast(req, on_done))
+        .unwrap_or(FastPrewriteSubmit::Fallback)
 }
 
 /// Returns the local store's health feedback and the interval to ask again,

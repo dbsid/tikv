@@ -1383,8 +1383,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
     fn call(
         &self,
         req: batch_commands_request::Request,
-    ) -> futures::future::BoxFuture<'static, Result<batch_commands_response::Response, Error>>
-    {
+    ) -> futures::future::BoxFuture<'static, Result<batch_commands_response::Response, Error>> {
         let (tx, mut rx) = unbounded(WakePolicy::Immediately);
         let mut batcher = None;
         let res = {
@@ -1501,9 +1500,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                             exec_detail_v2
                                 .mut_scan_detail_v2()
                                 .set_get_snapshot_nanos(stats.latency_stats.snapshot_wait_time_ns);
-                            exec_detail_v2
-                                .mut_ru_v2()
-                                .set_storage_processed_keys_get(1);
+                            exec_detail_v2.mut_ru_v2().set_storage_processed_keys_get(1);
                             set_time_detail(exec_detail_v2, elapsed, &stats.latency_stats);
                             let nanos = elapsed.as_nanos() as u64;
                             exec_detail_v2
@@ -1747,12 +1744,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
-        let penalty_info = self.resource_manager.as_ref().map(|_| {
-            (
-                pb_ctx.get_resource_control_context().clone(),
-                pb_ctx.get_request_source().to_owned(),
-            )
-        });
         let begin = Instant::now();
         let v = self.storage.try_get_sync(
             pb_ctx,
@@ -1766,9 +1757,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             // region errors or key errors.
             return None;
         };
-        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
-            rm.consume_penalty(rc_ctx, req_src);
-        }
+        consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
         let get_snapshot_nanos = stats.latency_stats.snapshot_wait_time_ns;
@@ -1820,12 +1809,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
-        let penalty_info = self.resource_manager.as_ref().map(|_| {
-            (
-                pb_ctx.get_resource_control_context().clone(),
-                pb_ctx.get_request_source().to_owned(),
-            )
-        });
         let begin = Instant::now();
         let keys: Vec<Key> = req.keys.iter().map(|k| Key::from_raw(k)).collect();
         let v = self.storage.try_batch_get_sync(
@@ -1851,9 +1834,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                 commit_ts: val_entry.commit_ts.map_or(0, |ts| ts.into_inner()),
             });
         }
-        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
-            rm.consume_penalty(rc_ctx, req_src);
-        }
+        consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
         let get_snapshot_nanos = stats.latency_stats.snapshot_wait_time_ns;
@@ -1904,12 +1885,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             PessimisticLockWakeUpMode::WakeUpModeForceLock => true,
         };
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
-        let penalty_info = self.resource_manager.as_ref().map(|_| {
-            (
-                pb_ctx.get_resource_control_context().clone(),
-                pb_ctx.get_request_source().to_owned(),
-            )
-        });
         let begin = Instant::now();
         let typed = crate::storage::txn::commands::AcquirePessimisticLock::new(
             vec![(Key::from_raw(req.key), req.should_not_exist, false)],
@@ -1957,9 +1932,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             Some(crate::storage::PessimisticLockKeyResult::Failed(_))
             | Some(crate::storage::PessimisticLockKeyResult::Waiting) => return None,
         };
-        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
-            rm.consume_penalty(rc_ctx, req_src);
-        }
+        consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
         if process_nanos > 0 {
@@ -2003,12 +1976,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             PessimisticLockWakeUpMode::WakeUpModeForceLock => true,
         };
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
-        let penalty_info = self.resource_manager.as_ref().map(|_| {
-            (
-                pb_ctx.get_resource_control_context().clone(),
-                pb_ctx.get_request_source().to_owned(),
-            )
-        });
         let begin = Instant::now();
         let keys: Vec<(Key, bool, bool)> = req
             .keys
@@ -2065,9 +2032,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                 | crate::storage::PessimisticLockKeyResult::Waiting => return None,
             }
         }
-        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
-            rm.consume_penalty(rc_ctx, req_src);
-        }
+        consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
         if process_nanos > 0 {
@@ -2101,19 +2066,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
-        let penalty_info = self.resource_manager.as_ref().map(|_| {
-            (
-                pb_ctx.get_resource_control_context().clone(),
-                pb_ctx.get_request_source().to_owned(),
-            )
-        });
         let begin = Instant::now();
-        let mut resp = self
-            .copr
-            .try_handle_unary_request_sync_fast(self.storage.get_engine_mut(), pb_ctx, &req)?;
-        if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info) {
-            rm.consume_penalty(rc_ctx, req_src);
-        }
+        let mut resp = self.copr.try_handle_unary_request_sync_fast(
+            self.storage.get_engine_mut(),
+            pb_ctx,
+            &req,
+        )?;
+        consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         resp.total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
         if resp.get_snapshot_nanos > 0 {
@@ -2134,6 +2093,220 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         Some(Ok(resp))
     }
 
+    fn try_prewrite_submit_fast(
+        &mut self,
+        req: crate::server::local::FastPrewriteRequest<'_>,
+        on_done: Box<dyn FnOnce(Option<crate::server::local::FastPrewriteResponse>) + Send>,
+    ) -> crate::server::local::FastPrewriteSubmit {
+        use kvproto::kvrpcpb;
+        use protobuf::ProtobufEnum;
+
+        if req.ctx.cluster_id > 0 && req.ctx.cluster_id != self.cluster_id {
+            return crate::server::local::FastPrewriteSubmit::Immediate(Err(
+                Error::ClusterIDMisMatch {
+                    request_id: req.ctx.cluster_id,
+                    cluster_id: self.cluster_id,
+                },
+            ));
+        }
+        if req.mutations.is_empty() || req.primary.is_empty() {
+            return crate::server::local::FastPrewriteSubmit::Fallback;
+        }
+        if req.mutations.len() > 1 {
+            if req.mutations.len() <= 8 {
+                for i in 1..req.mutations.len() {
+                    for j in 0..i {
+                        if req.mutations[i].key == req.mutations[j].key {
+                            return crate::server::local::FastPrewriteSubmit::Fallback;
+                        }
+                    }
+                }
+            } else {
+                let mut seen = collections::HashSet::with_capacity_and_hasher(
+                    req.mutations.len(),
+                    Default::default(),
+                );
+                for m in req.mutations {
+                    if !seen.insert(m.key) {
+                        return crate::server::local::FastPrewriteSubmit::Fallback;
+                    }
+                }
+            }
+        }
+        let Some(assertion_level) = kvrpcpb::AssertionLevel::from_i32(req.assertion_level) else {
+            return crate::server::local::FastPrewriteSubmit::Fallback;
+        };
+        let Some(pb_ctx) = build_fast_pb_context(&req.ctx) else {
+            return crate::server::local::FastPrewriteSubmit::Fallback;
+        };
+        let mut mutations = Vec::with_capacity(req.mutations.len());
+        for m in req.mutations {
+            let Some(op) = kvrpcpb::Op::from_i32(m.op) else {
+                return crate::server::local::FastPrewriteSubmit::Fallback;
+            };
+            let Some(assertion) = kvrpcpb::Assertion::from_i32(m.assertion) else {
+                return crate::server::local::FastPrewriteSubmit::Fallback;
+            };
+            let key = Key::from_raw(m.key);
+            let mut_item = match op {
+                kvrpcpb::Op::Put => txn_types::Mutation::Put((key, m.value.to_vec()), assertion),
+                kvrpcpb::Op::Del => txn_types::Mutation::Delete(key, assertion),
+                kvrpcpb::Op::Lock => txn_types::Mutation::Lock(key, assertion),
+                kvrpcpb::Op::Insert => {
+                    txn_types::Mutation::Insert((key, m.value.to_vec()), assertion)
+                }
+                kvrpcpb::Op::CheckNotExists => txn_types::Mutation::CheckNotExists(key, assertion),
+                _ => return crate::server::local::FastPrewriteSubmit::Fallback,
+            };
+            mutations.push(mut_item);
+        }
+        let expected_prev_commit_ts = if req.expected_prev_commit_ts != 0 {
+            Some(txn_types::TimeStamp::from(req.expected_prev_commit_ts))
+        } else {
+            None
+        };
+        let typed = crate::storage::txn::commands::Prewrite::new(
+            mutations,
+            req.primary.to_vec(),
+            req.start_version.into(),
+            req.lock_ttl,
+            req.skip_constraint_check,
+            req.txn_size,
+            req.min_commit_ts.into(),
+            req.max_commit_ts.into(),
+            None,
+            true,
+            assertion_level,
+            pb_ctx,
+        );
+        let crate::storage::txn::commands::Command::Prewrite(cmd) = typed.cmd else {
+            unreachable!()
+        };
+        let begin = Instant::now();
+        // Capture resource_manager unconditionally so `charge_request_base_cost`
+        // runs even when penalty_total_cpu_time_ms and penalty_write_bytes are 0.
+        let pending_penalty = self.resource_manager.as_ref().map(|rm| {
+            (
+                rm.clone(),
+                std::str::from_utf8(req.ctx.resource_group_name)
+                    .unwrap_or("")
+                    .to_owned(),
+                req.ctx.penalty_total_cpu_time_ms,
+                req.ctx.penalty_write_bytes,
+                std::str::from_utf8(req.ctx.request_source)
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        });
+        let start =
+            self.storage
+                .try_prewrite_one_pc_async(cmd, expected_prev_commit_ts, move |outcome| {
+                    match outcome {
+                        Some(
+                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Committed {
+                                one_pc_commit_ts,
+                                stats,
+                                snapshot_nanos,
+                                process_nanos,
+                                async_write_nanos,
+                            },
+                        ) => {
+                            if let Some((rm, group_name, cpu_ms, write_bytes, req_src)) =
+                                pending_penalty
+                            {
+                                rm.consume_penalty_raw(&group_name, cpu_ms, write_bytes, &req_src);
+                            }
+                            let elapsed = begin.saturating_elapsed();
+                            let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+                            LOCAL_MSG_HISTOGRAM_STATIC
+                                .kv_prewrite
+                                .observe(elapsed.as_secs_f64());
+                            let sched_process_nanos =
+                                process_nanos.saturating_add(async_write_nanos);
+                            if sched_process_nanos > 0 {
+                                LOCAL_WRITE_STAGES
+                                    .kv_prewrite
+                                    .scheduler_process
+                                    .observe(nanos_to_secs(sched_process_nanos));
+                            }
+                            on_done(Some(crate::server::local::FastPrewriteResponse {
+                                outcome: crate::server::local::FastPrewriteOutcome::Committed {
+                                    one_pc_commit_ts: one_pc_commit_ts.into_inner(),
+                                },
+                                total_rpc_wall_time_ns,
+                                process_wall_time_ns: process_nanos,
+                                wait_wall_time_ns: async_write_nanos,
+                                get_snapshot_nanos: snapshot_nanos,
+                                total_versions: stats.write.total_op_count() as u64,
+                                processed_versions: stats.write.processed_keys as u64,
+                                processed_versions_size: stats.processed_size as u64,
+                            }));
+                        }
+                        _ => on_done(None),
+                    }
+                });
+        match start {
+            crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback => {
+                crate::server::local::FastPrewriteSubmit::Fallback
+            }
+            crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Pending(fut) => {
+                crate::server::local::FastPrewriteSubmit::Pending(fut)
+            }
+            crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Immediate(outcome) => {
+                consume_fast_penalty(&self.resource_manager, &req.ctx);
+                let elapsed = begin.saturating_elapsed();
+                let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+                LOCAL_MSG_HISTOGRAM_STATIC
+                    .kv_prewrite
+                    .observe(elapsed.as_secs_f64());
+                match outcome {
+                    crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::WriteConflict {
+                        start_ts,
+                        conflict_start_ts,
+                        conflict_commit_ts,
+                        key,
+                        primary,
+                        reason,
+                        stats,
+                        snapshot_nanos,
+                        process_nanos,
+                    } => {
+                        if process_nanos > 0 {
+                            LOCAL_WRITE_STAGES
+                                .kv_prewrite
+                                .scheduler_process
+                                .observe(nanos_to_secs(process_nanos));
+                        }
+                        crate::server::local::FastPrewriteSubmit::Immediate(Ok(
+                            crate::server::local::FastPrewriteResponse {
+                                outcome: crate::server::local::FastPrewriteOutcome::WriteConflict {
+                                    start_ts: start_ts.into_inner(),
+                                    conflict_ts: conflict_start_ts.into_inner(),
+                                    conflict_commit_ts: conflict_commit_ts.into_inner(),
+                                    reason: reason.value(),
+                                    key,
+                                    primary,
+                                },
+                                total_rpc_wall_time_ns,
+                                process_wall_time_ns: process_nanos,
+                                wait_wall_time_ns: 0,
+                                get_snapshot_nanos: snapshot_nanos,
+                                total_versions: stats.write.total_op_count() as u64,
+                                processed_versions: stats.write.processed_keys as u64,
+                                processed_versions_size: stats.processed_size as u64,
+                            },
+                        ))
+                    }
+                    crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Committed {
+                        ..
+                    } => {
+                        unreachable!("Committed outcome is delivered via async Pending future")
+                    }
+                }
+            }
+        }
+    }
+
     fn health_feedback(&self) -> Option<(HealthFeedback, Duration)> {
         let interval = self.health_feedback_interval?;
         let attacher = HealthFeedbackAttacher::new(
@@ -2144,6 +2317,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             self.resource_manager.clone(),
         );
         Some((attacher.gen_health_feedback_pb(), interval))
+    }
+}
+
+#[inline]
+fn consume_fast_penalty(
+    resource_manager: &Option<Arc<ResourceGroupManager>>,
+    ctx: &crate::server::local::FastContext<'_>,
+) {
+    if let Some(rm) = resource_manager {
+        let group_name = std::str::from_utf8(ctx.resource_group_name).unwrap_or("");
+        let req_src = std::str::from_utf8(ctx.request_source).unwrap_or("");
+        rm.consume_penalty_raw(
+            group_name,
+            ctx.penalty_total_cpu_time_ms,
+            ctx.penalty_write_bytes,
+            req_src,
+        );
     }
 }
 
@@ -2201,14 +2391,21 @@ fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Co
     if !c.request_source.is_empty() {
         ctx.set_request_source(std::str::from_utf8(c.request_source).ok()?.to_owned());
     }
-    if !c.resource_group_name.is_empty() || c.override_priority != 0 {
+    if !c.resource_group_name.is_empty()
+        || c.override_priority != 0
+        || c.penalty_total_cpu_time_ms != 0.0
+        || c.penalty_write_bytes != 0.0
+    {
         let rc = ctx.mut_resource_control_context();
         if !c.resource_group_name.is_empty() {
-            rc.set_resource_group_name(
-                std::str::from_utf8(c.resource_group_name).ok()?.to_owned(),
-            );
+            rc.set_resource_group_name(std::str::from_utf8(c.resource_group_name).ok()?.to_owned());
         }
         rc.set_override_priority(c.override_priority);
+        if c.penalty_total_cpu_time_ms != 0.0 || c.penalty_write_bytes != 0.0 {
+            let penalty = rc.mut_penalty();
+            penalty.set_total_cpu_time_ms(c.penalty_total_cpu_time_ms);
+            penalty.set_write_bytes(c.penalty_write_bytes);
+        }
     }
     Some(ctx)
 }
@@ -2561,8 +2758,12 @@ fn handle_measures_for_local(measures: &mut MeasuredBatchResponse) {
         if let Some(exec_details) = exec_details {
             observe_local_request_stages(measure.label, exec_details);
             let nanos = elapsed.as_nanos() as u64;
-            exec_details.mut_time_detail().set_total_rpc_wall_time_ns(nanos);
-            exec_details.mut_time_detail_v2().set_total_rpc_wall_time_ns(nanos);
+            exec_details
+                .mut_time_detail()
+                .set_total_rpc_wall_time_ns(nanos);
+            exec_details
+                .mut_time_detail_v2()
+                .set_total_rpc_wall_time_ns(nanos);
         }
     }
 }

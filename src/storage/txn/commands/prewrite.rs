@@ -31,7 +31,10 @@ use crate::storage::{
         Error, ErrorInner, Result,
         actions::{
             common::check_committed_record_on_err,
-            prewrite::{CommitKind, TransactionKind, TransactionProperties, prewrite},
+            prewrite::{
+                CommitKind, TransactionKind, TransactionProperties,
+                prewrite_with_expected_commit_ts,
+            },
         },
         commands::{
             Command, CommandExt, ReleasedLocks, ResponsePolicy, TypedCommand, WriteCommand,
@@ -216,10 +219,25 @@ impl Prewrite {
             secondary_keys: self.secondary_keys,
 
             assertion_level: self.assertion_level,
+            expected_prev_commit_ts: None,
 
             ctx: self.ctx,
             old_values: OldValues::default(),
         }
+    }
+
+    pub(crate) fn process_write_with_expected_commit_ts(
+        self,
+        snapshot: impl Snapshot,
+        context: WriteContext<'_, impl LockManager>,
+        expected_prev_commit_ts: Option<TimeStamp>,
+    ) -> Result<WriteResult> {
+        let mut prewriter = self.into_prewriter();
+        if expected_prev_commit_ts.is_some() {
+            prewriter.kind.skip_constraint_check = false;
+            prewriter.expected_prev_commit_ts = expected_prev_commit_ts;
+        }
+        prewriter.process_write(snapshot, context)
     }
 }
 
@@ -435,6 +453,7 @@ impl PrewritePessimistic {
             max_commit_ts: self.max_commit_ts,
 
             assertion_level: self.assertion_level,
+            expected_prev_commit_ts: None,
 
             ctx: self.ctx,
             old_values: OldValues::default(),
@@ -492,6 +511,7 @@ struct Prewriter<K: PrewriteKind> {
     old_values: OldValues,
     try_one_pc: bool,
     assertion_level: AssertionLevel,
+    expected_prev_commit_ts: Option<TimeStamp>,
 
     ctx: Context,
 }
@@ -536,8 +556,10 @@ impl<K: PrewriteKind> Prewriter<K> {
             }
         }
 
-        self.kind
-            .can_skip_constraint_check(&mut self.mutations, &snapshot, &mut context)?;
+        if self.expected_prev_commit_ts.is_none() {
+            self.kind
+                .can_skip_constraint_check(&mut self.mutations, &snapshot, &mut context)?;
+        }
         self.check_max_ts_synced(&snapshot)?;
 
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
@@ -634,7 +656,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             }
 
             let need_min_commit_ts = secondaries.is_some() || self.try_one_pc;
-            let prewrite_result = prewrite(
+            let prewrite_result = prewrite_with_expected_commit_ts(
                 txn,
                 reader,
                 &props,
@@ -642,6 +664,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 secondaries,
                 pessimistic_action,
                 expected_for_update_ts,
+                self.expected_prev_commit_ts,
             );
             match prewrite_result {
                 Ok((ts, old_value)) if !(need_min_commit_ts && ts.is_zero()) => {

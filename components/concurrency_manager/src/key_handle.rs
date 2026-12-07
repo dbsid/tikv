@@ -83,7 +83,31 @@ impl KeyHandleGuard {
     }
 
     pub fn with_lock<T>(&self, f: impl FnOnce(&mut Option<Lock>) -> T) -> T {
-        f(&mut self.handle.lock_store.lock())
+        struct OnePcSyncGuard<'a> {
+            handle: &'a KeyHandle,
+            guard: parking_lot::MutexGuard<'a, Option<Lock>>,
+            was_one_pc: bool,
+        }
+        impl Drop for OnePcSyncGuard<'_> {
+            fn drop(&mut self) {
+                let is_one_pc = self.guard.as_ref().is_some_and(|l| l.use_one_pc);
+                if self.was_one_pc != is_one_pc {
+                    // SAFETY: `table` is initialized before `KeyHandleGuard` is returned
+                    // from `LockTable::lock_key` and never mutated while the handle is alive.
+                    if let Some(table) = unsafe { &*self.handle.table.get() } {
+                        table.adjust_one_pc_locks(is_one_pc);
+                    }
+                }
+            }
+        }
+        let guard = self.handle.lock_store.lock();
+        let was_one_pc = guard.as_ref().is_some_and(|l| l.use_one_pc);
+        let mut sync_guard = OnePcSyncGuard {
+            handle: &self.handle,
+            guard,
+            was_one_pc,
+        };
+        f(&mut sync_guard.guard)
     }
 
     pub(crate) fn handle(&self) -> &Arc<KeyHandle> {
@@ -96,7 +120,12 @@ impl Drop for KeyHandleGuard {
         // We only keep the lock in memory until the write to the underlying
         // store finishes.
         // The guard can be released after finishes writing.
-        *self.handle.lock_store.lock() = None;
+        let prev = self.handle.lock_store.lock().take();
+        if prev.as_ref().is_some_and(|l| l.use_one_pc) {
+            if let Some(table) = unsafe { &*self.handle.table.get() } {
+                table.adjust_one_pc_locks(false);
+            }
+        }
     }
 }
 

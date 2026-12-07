@@ -38,7 +38,7 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{FutureExt as _, StreamExt, compat::Future01CompatExt};
+use futures::{FutureExt as _, StreamExt, compat::Future01CompatExt, future::BoxFuture};
 use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt},
     pdpb::QueryKind,
@@ -106,6 +106,43 @@ pub use tikv_util::deadline::DEFAULT_EXECUTION_DURATION_LIMIT;
 
 const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
 pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
+
+/// Result of a synchronous optimistic 1PC prewrite executed on the calling
+/// thread via [`TxnScheduler::try_prewrite_one_pc_async`].
+pub enum SyncPrewriteOnePcOutcome {
+    Committed {
+        one_pc_commit_ts: TimeStamp,
+        stats: Statistics,
+        snapshot_nanos: u64,
+        process_nanos: u64,
+        async_write_nanos: u64,
+    },
+    WriteConflict {
+        start_ts: TimeStamp,
+        conflict_start_ts: TimeStamp,
+        conflict_commit_ts: TimeStamp,
+        key: Vec<u8>,
+        primary: Vec<u8>,
+        reason: kvrpcpb::WriteConflictReason,
+        stats: Statistics,
+        snapshot_nanos: u64,
+        process_nanos: u64,
+    },
+}
+
+/// Immediate return status of [`TxnScheduler::try_prewrite_one_pc_async`].
+pub enum SyncPrewriteOnePcStart {
+    /// Completed synchronously on the calling thread (e.g., write conflict).
+    /// The completion callback is NOT called.
+    Immediate(SyncPrewriteOnePcOutcome),
+    /// Submitted to Raft asynchronously; the caller must drive the returned
+    /// future (e.g. via `poll_future_notify`) after releasing any thread-local
+    /// service borrows. The completion callback will be invoked exactly once.
+    Pending(BoxFuture<'static, ()>),
+    /// Ineligible before proposing; nothing was written and the callback is
+    /// NOT called. Caller should fall back to the standard async path.
+    Fallback,
+}
 
 type SVec<T> = SmallVec<[T; 4]>;
 
@@ -807,9 +844,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                             | crate::storage::PessimisticLockKeyResult::Waiting
                     )
                 }),
-                ProcessResult::PessimisticLockRes { res: Err(_) } | ProcessResult::Failed { .. } => {
-                    true
-                }
+                ProcessResult::PessimisticLockRes { res: Err(_) }
+                | ProcessResult::Failed { .. } => true,
                 _ => false,
             };
             if has_fallback_result {
@@ -860,6 +896,412 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             ProcessResult::Failed { err } => Some((Err(err), stat, snapshot_nanos, process_nanos)),
             _ => unreachable!(),
         }
+    }
+
+    /// Tries to prepare an optimistic 1PC `Prewrite` synchronously on the
+    /// calling thread (latch acquisition, snapshot, MVCC processing, Raft
+    /// proposal submission) and returns the async completion future without
+    /// blocking the calling OS thread on Raft replication/apply.
+    ///
+    /// Respects `self.inner.enable_async_apply_prewrite` (only subscribing to
+    /// `WriteEvent::EVENT_COMMITTED` when enabled and `response_policy ==
+    /// ResponsePolicy::OnCommitted`) while keeping `lock_guards` (with
+    /// `use_one_pc = true`), write budgets, and scheduler latches held until
+    /// `WriteEvent::Finished`.
+    pub fn try_prewrite_one_pc_async(
+        &self,
+        engine: &mut E,
+        mut cmd: commands::Prewrite,
+        expected_prev_commit_ts: Option<TimeStamp>,
+        on_done: impl FnOnce(Option<SyncPrewriteOnePcOutcome>) + Send + 'static,
+    ) -> SyncPrewriteOnePcStart {
+        if !cmd.try_one_pc
+            || cmd.secondary_keys.is_some()
+            || cmd.mutations.is_empty()
+            || cmd.primary.is_empty()
+            || (expected_prev_commit_ts.is_some() && cmd.mutations.len() != 1)
+            || cmd.ctx.is_retry_request
+            || !self.inner.feature_gate.can_enable(LAST_CHANGE_TS)
+            || !self.inner.quota_limiter.is_foreground_unlimited()
+            || self.inner.causal_ts_provider.is_some()
+            || self.inner.too_busy(cmd.ctx.get_region_id())
+            || self.inner.memory_quota.in_use() >= self.inner.memory_quota.capacity()
+        {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        // Reject duplicate keys to avoid self-deadlocking
+        // `concurrency_manager.lock_key`.
+        if cmd.mutations.len() > 1 {
+            if cmd.mutations.len() <= 8 {
+                for i in 1..cmd.mutations.len() {
+                    let ki = cmd.mutations[i].key();
+                    for j in 0..i {
+                        if ki == cmd.mutations[j].key() {
+                            return SyncPrewriteOnePcStart::Fallback;
+                        }
+                    }
+                }
+            } else {
+                let mut seen = collections::HashSet::with_capacity_and_hasher(
+                    cmd.mutations.len(),
+                    Default::default(),
+                );
+                for m in &cmd.mutations {
+                    if !seen.insert(m.key()) {
+                        return SyncPrewriteOnePcStart::Fallback;
+                    }
+                }
+            }
+        }
+        if let Some(rm) = self.inner.resource_manager.as_ref() {
+            let rc_ctx = cmd.ctx.get_resource_control_context();
+            if let Some(limiter) = rm.get_resource_limiter(
+                rc_ctx.get_resource_group_name(),
+                &cmd.ctx.request_source,
+                rc_ctx.get_override_priority(),
+            ) {
+                if !rm.can_admit_sync(false, &limiter) {
+                    return SyncPrewriteOnePcStart::Fallback;
+                }
+            }
+        }
+        if engine.precheck_write_with_ctx(&cmd.ctx).is_err() {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let deadline = cmd.deadline();
+        if deadline.check().is_err() {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let cmd_write_bytes = cmd.write_bytes();
+        let mut lock = cmd.gen_lock();
+        if !lock.is_write_lock() {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let cid = self.inner.gen_id();
+        if !self.inner.latches.try_acquire_sync(&mut lock, cid) {
+            if lock.owned_count > 0 {
+                tikv_util::defer!(tracker::clear_tls_tracker_token());
+                self.release_latches(lock, cid, None);
+            }
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        struct OwnedSyncLatchGuard<E: Engine, L: LockManager> {
+            sched: TxnScheduler<E, L>,
+            lock: Option<Lock>,
+            cid: u64,
+        }
+        impl<E: Engine, L: LockManager> Drop for OwnedSyncLatchGuard<E, L> {
+            fn drop(&mut self) {
+                if let Some(lock) = self.lock.take() {
+                    tikv_util::defer!(tracker::clear_tls_tracker_token());
+                    self.sched.release_latches(lock, self.cid, None);
+                }
+            }
+        }
+        let latch_guard = OwnedSyncLatchGuard {
+            sched: self.clone(),
+            lock: Some(lock),
+            cid,
+        };
+        struct OwnedSyncWriteBudgetGuard<E: Engine, L: LockManager> {
+            sched: TxnScheduler<E, L>,
+            write_bytes: usize,
+            quota_bytes: usize,
+        }
+        impl<E: Engine, L: LockManager> Drop for OwnedSyncWriteBudgetGuard<E, L> {
+            fn drop(&mut self) {
+                let prev =
+                    self.sched
+                        .inner
+                        .running_write_bytes
+                        .fetch_sub(self.write_bytes, Ordering::AcqRel) as i64;
+                SCHED_WRITING_BYTES_GAUGE.set(prev - self.write_bytes as i64);
+                self.sched.inner.memory_quota.free(self.quota_bytes);
+                SCHED_TXN_MEMORY_QUOTA
+                    .in_use
+                    .set(self.sched.inner.memory_quota.in_use() as i64);
+                SCHED_CONTEX_GAUGE.dec();
+            }
+        }
+        let prev_write_bytes = self
+            .inner
+            .running_write_bytes
+            .fetch_add(cmd_write_bytes, Ordering::AcqRel) as i64;
+        SCHED_WRITING_BYTES_GAUGE.set(prev_write_bytes + cmd_write_bytes as i64);
+        self.inner.memory_quota.alloc_force(cmd_write_bytes);
+        SCHED_TXN_MEMORY_QUOTA
+            .in_use
+            .set(self.inner.memory_quota.in_use() as i64);
+        SCHED_CONTEX_GAUGE.inc();
+        let budget_guard = OwnedSyncWriteBudgetGuard {
+            sched: self.clone(),
+            write_bytes: cmd_write_bytes,
+            quota_bytes: cmd_write_bytes,
+        };
+
+        let begin = Instant::now();
+        let snap_ctx = SnapContext {
+            pb_ctx: &cmd.ctx,
+            ..Default::default()
+        };
+        let snapshot = match engine.try_snapshot_sync(&snap_ctx) {
+            Some(Ok(snap)) => snap,
+            _ => return SyncPrewriteOnePcStart::Fallback,
+        };
+        let snapshot_nanos = begin.saturating_elapsed().as_nanos() as u64;
+        if !snapshot.ext().is_max_ts_synced() {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let term = snapshot.ext().get_term();
+        let extra_op = snapshot.ext().get_txn_extra_op();
+        if let Some(term) = term {
+            cmd.ctx.set_term(term.get());
+        }
+
+        const TAG: CommandKind = CommandKind::prewrite;
+        let priority_tag = get_priority_tag(cmd.ctx.get_priority());
+        let proc_begin = Instant::now();
+        let mut stat = Statistics::default();
+        let context = WriteContext {
+            lock_mgr: &self.inner.lock_mgr,
+            concurrency_manager: self.inner.concurrency_manager.clone(),
+            extra_op,
+            statistics: &mut stat,
+            async_apply_prewrite: self.inner.enable_async_apply_prewrite,
+            raw_ext: None,
+            txn_status_cache: self.inner.txn_status_cache.clone(),
+        };
+        let write_result =
+            cmd.process_write_with_expected_commit_ts(snapshot, context, expected_prev_commit_ts);
+        let process_duration = proc_begin.saturating_elapsed();
+        let process_nanos = process_duration.as_nanos() as u64;
+
+        let write_result = match write_result {
+            Ok(res) => res,
+            Err(Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::WriteConflict {
+                start_ts,
+                conflict_start_ts,
+                conflict_commit_ts,
+                key,
+                primary,
+                reason,
+            })))) => {
+                KV_COMMAND_COUNTER_VEC_STATIC.get(TAG).inc();
+                SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+                    .get(priority_tag)
+                    .inc();
+                SCHED_STAGE_COUNTER_VEC.get(TAG).prepare_write_err.inc();
+                SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+                    .get(TAG)
+                    .observe(process_duration.as_secs_f64());
+                SCHED_HISTOGRAM_VEC_STATIC
+                    .get(TAG)
+                    .observe(begin.saturating_elapsed_secs());
+                return SyncPrewriteOnePcStart::Immediate(
+                    SyncPrewriteOnePcOutcome::WriteConflict {
+                        start_ts,
+                        conflict_start_ts,
+                        conflict_commit_ts,
+                        key,
+                        primary,
+                        reason,
+                        stats: stat,
+                        snapshot_nanos,
+                        process_nanos,
+                    },
+                );
+            }
+            Err(_) => return SyncPrewriteOnePcStart::Fallback,
+        };
+
+        if deadline.check().is_err() {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let one_pc_commit_ts = match &write_result.pr {
+            ProcessResult::PrewriteResult { result }
+                if result.locks.is_empty() && !result.one_pc_commit_ts.is_zero() =>
+            {
+                result.one_pc_commit_ts
+            }
+            _ => return SyncPrewriteOnePcStart::Fallback,
+        };
+        if !write_result.lock_info.is_empty()
+            || !write_result.released_locks.is_empty()
+            || !write_result.new_acquired_locks.is_empty()
+            || write_result.to_be_write.modifies.is_empty()
+        {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+        let has_lock_cf_modify = write_result.to_be_write.modifies.iter().any(|m| {
+            matches!(
+                m,
+                Modify::Put(cf, ..) | Modify::Delete(cf, ..) if *cf == CF_LOCK
+            ) || matches!(m, Modify::PessimisticLock(..))
+        });
+        if has_lock_cf_modify {
+            return SyncPrewriteOnePcStart::Fallback;
+        }
+
+        let WriteResult {
+            ctx,
+            mut to_be_write,
+            rows,
+            lock_guards,
+            known_txn_status,
+            response_policy,
+            ..
+        } = write_result;
+        to_be_write.deadline = Some(deadline);
+        if ctx.get_disk_full_opt() == DiskFullOpt::AllowedOnAlmostFull {
+            to_be_write.disk_full_opt = DiskFullOpt::AllowedOnAlmostFull;
+        }
+
+        let region_id = ctx.region_id;
+        let write_size = to_be_write.size();
+        let flow_controlled = self.inner.flow_controller.enabled();
+        if flow_controlled {
+            if !self.inner.flow_controller.is_unlimited(region_id) {
+                return SyncPrewriteOnePcStart::Fallback;
+            }
+            let _ = self.inner.flow_controller.consume(region_id, write_size);
+        }
+
+        let use_async_apply = self.inner.enable_async_apply_prewrite
+            && response_policy == ResponsePolicy::OnCommitted;
+        let subscribed = if use_async_apply {
+            WriteEvent::BASIC_EVENT | WriteEvent::EVENT_COMMITTED
+        } else {
+            WriteEvent::BASIC_EVENT
+        };
+        let async_write_begin = Instant::now();
+        let mut stream = engine.async_write(&ctx, to_be_write, subscribed, None);
+        let sched = self.clone();
+        let fut = async move {
+            let mut replied = false;
+            let mut on_done = Some(on_done);
+            while let Some(ev) = stream.next().await {
+                match ev {
+                    WriteEvent::Committed => {
+                        if use_async_apply && !replied {
+                            replied = true;
+                            SCHED_STAGE_COUNTER_VEC.get(TAG).async_apply_prewrite.inc();
+                            let async_write_nanos =
+                                async_write_begin.saturating_elapsed().as_nanos() as u64;
+                            if let Some(cb) = on_done.take() {
+                                cb(Some(SyncPrewriteOnePcOutcome::Committed {
+                                    one_pc_commit_ts,
+                                    stats: std::mem::take(&mut stat),
+                                    snapshot_nanos,
+                                    process_nanos,
+                                    async_write_nanos,
+                                }));
+                            }
+                        }
+                    }
+                    WriteEvent::Proposed => {}
+                    WriteEvent::Finished(res) => match res {
+                        Ok(()) => {
+                            // Release memory locks before updating txn_status_cache & latches,
+                            // matching `on_write_finished`.
+                            drop(lock_guards);
+                            if !known_txn_status.is_empty() {
+                                let now = std::time::SystemTime::now();
+                                for (start_ts, commit_ts) in known_txn_status {
+                                    sched
+                                        .inner
+                                        .txn_status_cache
+                                        .insert_committed(start_ts, commit_ts, now);
+                                }
+                            }
+                            KV_COMMAND_COUNTER_VEC_STATIC.get(TAG).inc();
+                            SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
+                                .get(priority_tag)
+                                .inc();
+                            if replied {
+                                SCHED_STAGE_COUNTER_VEC
+                                    .get(TAG)
+                                    .async_apply_prewrite_finish
+                                    .inc();
+                            } else {
+                                SCHED_STAGE_COUNTER_VEC.get(TAG).write_finish.inc();
+                            }
+                            SCHED_PROCESSING_READ_HISTOGRAM_STATIC
+                                .get(TAG)
+                                .observe(process_duration.as_secs_f64());
+                            SCHED_HISTOGRAM_VEC_STATIC
+                                .get(TAG)
+                                .observe(begin.saturating_elapsed_secs());
+                            KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
+                                .get(TAG)
+                                .observe(rows as f64);
+                            drop(latch_guard);
+                            drop(budget_guard);
+                            if !replied {
+                                let async_write_nanos =
+                                    async_write_begin.saturating_elapsed().as_nanos() as u64;
+                                if let Some(cb) = on_done.take() {
+                                    cb(Some(SyncPrewriteOnePcOutcome::Committed {
+                                        one_pc_commit_ts,
+                                        stats: std::mem::take(&mut stat),
+                                        snapshot_nanos,
+                                        process_nanos,
+                                        async_write_nanos,
+                                    }));
+                                }
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            if Self::is_undetermined_error(&e) {
+                                mem::forget(lock_guards);
+                                mem::forget(latch_guard);
+                                mem::forget(budget_guard);
+                                if !tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                                    panic!(
+                                        "undetermined error in async 1pc prewrite: {:?} cid={} replied={}",
+                                        e, cid, replied
+                                    );
+                                }
+                                if !replied {
+                                    if let Some(cb) = on_done.take() {
+                                        cb(None);
+                                    }
+                                }
+                                return;
+                            }
+                            drop(lock_guards);
+                            if !replied && flow_controlled {
+                                sched.inner.flow_controller.unconsume(region_id, write_size);
+                            }
+                            drop(latch_guard);
+                            drop(budget_guard);
+                            if !replied {
+                                if let Some(cb) = on_done.take() {
+                                    cb(None);
+                                }
+                            }
+                            return;
+                        }
+                    },
+                }
+            }
+            // Undetermined outcome: never release latches or memory locks.
+            mem::forget(lock_guards);
+            mem::forget(latch_guard);
+            mem::forget(budget_guard);
+            if !tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                panic!(
+                    "response channel is unexpectedly dropped in async 1pc prewrite, cid {} replied={}",
+                    cid, replied
+                );
+            }
+            if !replied {
+                if let Some(cb) = on_done.take() {
+                    cb(None);
+                }
+            }
+        };
+        SyncPrewriteOnePcStart::Pending(Box::pin(fut))
     }
 
     /// Releases all the latches held by a command.
