@@ -280,6 +280,13 @@ pub struct Config {
     #[online_config(skip)]
     pub labels: HashMap<String, String>,
 
+    /// Enables the plaintext raw-TCP `fast_raft` transport (`Upgrade:
+    /// tikv-raft-v1`) on `status_addr`. Defaults to `None` (enabled
+    /// automatically only in embedded TiKV deployments and disabled by
+    /// default in standalone `tikv-server`).
+    #[online_config(skip)]
+    pub enable_fast_raft: Option<bool>,
+
     #[doc(hidden)]
     #[serde(skip_serializing)]
     #[online_config(hidden)]
@@ -366,11 +373,18 @@ impl Default for Config {
             simplify_metrics: false,
             health_feedback_interval: ReadableDuration::secs(1),
             inspect_network_interval: ReadableDuration::millis(100),
+            enable_fast_raft: None,
         }
     }
 }
 
 impl Config {
+    #[inline]
+    pub fn fast_raft_enabled(&self) -> bool {
+        self.enable_fast_raft
+            .unwrap_or_else(crate::server::local::is_embedded)
+    }
+
     #[inline]
     pub fn heavy_load_wait_duration(&self) -> Duration {
         self.heavy_load_wait_duration

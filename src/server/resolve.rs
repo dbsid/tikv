@@ -45,6 +45,13 @@ pub fn store_address_refresh_interval_secs() -> u64 {
 pub trait StoreAddrResolver: Send + Clone {
     /// Resolves the address for the specified store id asynchronously.
     fn resolve(&self, store_id: u64, cb: Callback) -> Result<()>;
+
+    /// Returns the cached status address (e.g. `host:20280`) for `store_id` if
+    /// known and routable, used to negotiate low-latency `tikv-raft-v1`
+    /// streams.
+    fn resolve_status_addr(&self, _store_id: u64) -> Option<String> {
+        None
+    }
 }
 
 /// A task for resolving store addresses.
@@ -72,6 +79,7 @@ where
 {
     pd_client: Arc<T>,
     store_addrs: HashMap<u64, StoreAddr>,
+    status_addrs: Arc<Mutex<HashMap<u64, String>>>,
     state: Arc<Mutex<GlobalReplicationState>>,
     router: R,
 }
@@ -109,6 +117,7 @@ where
             // it explicitly.
             Err(pd_client::Error::StoreTombstone(_)) => {
                 RESOLVE_STORE_COUNTER_STATIC.tombstone.inc();
+                self.status_addrs.lock().unwrap().remove(&store_id);
                 self.router.report_store_maybe_tombstone(store_id);
                 return Err(Error::StoreTombstone(store_id));
             }
@@ -119,6 +128,7 @@ where
                 // be distinguished from this response.
                 if format!("{:?}", e).contains("not found") {
                     RESOLVE_STORE_COUNTER_STATIC.not_found.inc();
+                    self.status_addrs.lock().unwrap().remove(&store_id);
                     // Keep address resolution retryable, but let raftstore-v2
                     // clean up existing peer-removal records for this store.
                     self.router.report_store_maybe_tombstone(store_id);
@@ -141,7 +151,16 @@ where
         if let Some(group_id) = group_id {
             self.router.report_resolved(store_id, group_id);
         }
+        let status_addr = s.get_status_address().to_owned();
         let addr = take_peer_address(&mut s);
+        if crate::server::fast_raft::is_valid_status_addr_for_peer(&status_addr, &addr) {
+            self.status_addrs
+                .lock()
+                .unwrap()
+                .insert(store_id, status_addr);
+        } else {
+            self.status_addrs.lock().unwrap().remove(&store_id);
+        }
         // In some tests, we use empty address for store first,
         // so we should ignore here.
         // TODO: we may remove this check after we refactor the test.
@@ -171,11 +190,15 @@ where
 #[derive(Clone)]
 pub struct PdStoreAddrResolver {
     sched: Scheduler<Task>,
+    status_addrs: Arc<Mutex<HashMap<u64, String>>>,
 }
 
 impl PdStoreAddrResolver {
     pub fn new(sched: Scheduler<Task>) -> PdStoreAddrResolver {
-        PdStoreAddrResolver { sched }
+        PdStoreAddrResolver {
+            sched,
+            status_addrs: Arc::default(),
+        }
     }
 }
 
@@ -190,14 +213,19 @@ where
     R: RaftExtension + 'static,
 {
     let state = Arc::new(Mutex::new(GlobalReplicationState::default()));
+    let status_addrs: Arc<Mutex<HashMap<u64, String>>> = Arc::default();
     let runner = Runner {
         pd_client,
         store_addrs: HashMap::default(),
+        status_addrs: status_addrs.clone(),
         state: state.clone(),
         router,
     };
     let scheduler = worker.start("addr-resolver", runner);
-    let resolver = PdStoreAddrResolver::new(scheduler);
+    let resolver = PdStoreAddrResolver {
+        sched: scheduler,
+        status_addrs,
+    };
     (resolver, state)
 }
 
@@ -206,6 +234,10 @@ impl StoreAddrResolver for PdStoreAddrResolver {
         let task = Task { store_id, cb };
         box_try!(self.sched.schedule(task));
         Ok(())
+    }
+
+    fn resolve_status_addr(&self, store_id: u64) -> Option<String> {
+        self.status_addrs.lock().unwrap().get(&store_id).cloned()
     }
 }
 
@@ -311,6 +343,7 @@ mod tests {
         Runner {
             pd_client: Arc::new(client),
             store_addrs: HashMap::default(),
+            status_addrs: Arc::default(),
             state: Default::default(),
             router: MockExtension::default(),
         }
