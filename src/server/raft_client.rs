@@ -8,7 +8,7 @@ use std::{
     result,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -40,7 +40,7 @@ use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
     lru::LruCache,
-    thread_name_prefix::RAFT_STREAM_THREAD,
+    thread_name_prefix::{RAFT_STREAM_THREAD, STORE_WRITER_THREAD},
     time::{InstantExt, duration_to_sec},
     timer::GLOBAL_TIMER_HANDLE,
     worker::{Scheduler, Worker},
@@ -106,11 +106,40 @@ impl From<u8> for ConnState {
     }
 }
 
+thread_local! {
+    static IS_STORE_WRITER_THREAD: bool = std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with(STORE_WRITER_THREAD));
+}
+
+#[inline]
+fn is_store_writer_thread() -> bool {
+    IS_STORE_WRITER_THREAD.with(|v| *v)
+}
+
+/// Callback attached to `Queue` for zero-thread-hop non-blocking TCP flushes.
+pub(crate) trait FastTxFlusher: Send + Sync {
+    /// Attempts a non-blocking drain + TCP write of messages in `queue`.
+    /// Returns `true` if the background per-connection sender thread should be
+    /// woken.
+    fn try_flush_inline(&self, queue: &Queue) -> bool;
+
+    /// Schedules an asynchronous flush on the shared low-latency dispatcher
+    /// thread so serial `store-writer` threads do not stall `fdatasync`
+    /// batches on protobuf encoding or socket writes. Returns `true` if the
+    /// per-connection sender thread should be woken directly as fallback.
+    fn schedule_dispatch(&self) -> bool;
+}
+
 /// A quick queue for sending raft messages.
-struct Queue {
+pub(crate) struct Queue {
     buf: ArrayQueue<(RaftMessage, Instant)>,
     conn_state: AtomicU8,
     waker: Mutex<Option<Waker>>,
+    fast_active: AtomicBool,
+    fast_parked: AtomicBool,
+    fast_thread: Mutex<Option<std::thread::Thread>>,
+    fast_flusher: std::sync::RwLock<Option<Arc<dyn FastTxFlusher>>>,
 }
 
 impl Queue {
@@ -120,6 +149,10 @@ impl Queue {
             buf: ArrayQueue::new(cap),
             conn_state: AtomicU8::new(ConnState::Established as u8),
             waker: Mutex::new(None),
+            fast_active: AtomicBool::new(false),
+            fast_parked: AtomicBool::new(false),
+            fast_thread: Mutex::new(None),
+            fast_flusher: std::sync::RwLock::new(None),
         }
     }
 
@@ -129,7 +162,7 @@ impl Queue {
     /// finally.
     ///
     /// True when the message is pushed into queue otherwise false.
-    fn push(&self, msg_with_time: (RaftMessage, Instant)) -> Result<(), DiscardReason> {
+    pub(crate) fn push(&self, msg_with_time: (RaftMessage, Instant)) -> Result<(), DiscardReason> {
         match self.conn_state.load(Ordering::SeqCst).into() {
             ConnState::Established => match self.buf.push(msg_with_time) {
                 Ok(()) => Ok(()),
@@ -141,12 +174,88 @@ impl Queue {
     }
 
     fn set_conn_state(&self, s: ConnState) {
+        let disconnected = matches!(s, ConnState::Disconnected);
         self.conn_state.store(s as u8, Ordering::SeqCst);
+        if disconnected && self.fast_active.load(Ordering::Acquire) {
+            if let Some(th) = self.fast_thread.lock().unwrap().as_ref() {
+                th.unpark();
+            }
+        }
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.conn_state.load(Ordering::Acquire) == ConnState::Disconnected as u8
+    }
+
+    pub(crate) fn attach_fast_tx(&self, th: std::thread::Thread, flusher: Arc<dyn FastTxFlusher>) {
+        *self.fast_thread.lock().unwrap() = Some(th);
+        *self.fast_flusher.write().unwrap() = Some(flusher);
+        self.fast_parked.store(false, Ordering::Relaxed);
+        self.fast_active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn detach_fast_tx(&self) {
+        self.fast_active.store(false, Ordering::Release);
+        self.fast_parked.store(false, Ordering::Release);
+        *self.fast_flusher.write().unwrap() = None;
+        *self.fast_thread.lock().unwrap() = None;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn wake_fast_thread(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.fast_parked.load(Ordering::Relaxed)
+            && self.fast_parked.swap(false, Ordering::AcqRel)
+        {
+            if let Some(th) = self.fast_thread.lock().unwrap().as_ref() {
+                th.unpark();
+            }
+        }
+    }
+
+    /// Parks the fast sender background thread up to `timeout` unless new work,
+    /// `extra_ready()`, or disconnect is observed.
+    pub(crate) fn park_fast_thread<F: Fn() -> bool>(&self, timeout: Duration, extra_ready: F) {
+        if !self.buf.is_empty() || extra_ready() || self.is_disconnected() {
+            return;
+        }
+        self.fast_parked.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.buf.is_empty() || extra_ready() || self.is_disconnected() {
+            self.fast_parked.store(false, Ordering::Relaxed);
+            return;
+        }
+        std::thread::park_timeout(timeout);
+        self.fast_parked.store(false, Ordering::Relaxed);
     }
 
     /// Wakes up consumer to retrive message.
     fn notify(&self) {
         if !self.buf.is_empty() {
+            if self.fast_active.load(Ordering::Acquire) {
+                let need_wake = match self.fast_flusher.try_read() {
+                    Ok(guard) => match guard.as_ref() {
+                        Some(flusher) => {
+                            if is_store_writer_thread() {
+                                flusher.schedule_dispatch()
+                            } else {
+                                flusher.try_flush_inline(self)
+                            }
+                        }
+                        None => true,
+                    },
+                    Err(_) => true,
+                };
+                if need_wake {
+                    self.wake_fast_thread();
+                }
+                return;
+            }
             let t = self.waker.lock().unwrap().take();
             if let Some(t) = t {
                 t.wake();
@@ -161,7 +270,7 @@ impl Queue {
     }
 
     /// Gets message from the head of the queue.
-    fn try_pop(&self) -> Option<(RaftMessage, Instant)> {
+    pub(crate) fn try_pop(&self) -> Option<(RaftMessage, Instant)> {
         self.buf.pop()
     }
 
@@ -390,7 +499,7 @@ impl Buffer for MessageBuffer {
 }
 
 /// Reporter reports whether a snapshot is sent successfully.
-struct SnapshotReporter<R> {
+pub(crate) struct SnapshotReporter<R> {
     raft_router: R,
     region_id: u64,
     to_peer_id: u64,
@@ -401,6 +510,15 @@ impl<R> SnapshotReporter<R>
 where
     R: RaftExtension + 'static,
 {
+    pub(crate) fn new(raft_router: R, region_id: u64, to_peer_id: u64, to_store_id: u64) -> Self {
+        SnapshotReporter {
+            raft_router,
+            region_id,
+            to_peer_id,
+            to_store_id,
+        }
+    }
+
     pub fn report(&self, status: SnapshotStatus) {
         debug!(
             "send snapshot";
@@ -577,7 +695,7 @@ where
 }
 
 #[derive(PartialEq)]
-enum RaftCallRes {
+pub(crate) enum RaftCallRes {
     // the call is not supported, probably due to visiting to older version TiKV
     Fallback,
     // the connection is aborted or closed
@@ -955,17 +1073,66 @@ async fn start<S, R>(
             }
         }
 
-        let client = TikvClient::new(channel);
-        let f = back_end.batch_call(&client, addr.clone());
-        let mut res = f.await; // block here until the stream call is closed or aborted.
-        if res == Ok(RaftCallRes::Fallback) {
-            // If the call is setup successfully, it will never finish. Returning
-            // `UnImplemented` means the batch_call is not supported, we are probably
-            // connect to an old version of TiKV. So we need to fallback to use
-            // legacy API.
-            let f = back_end.call(&client, addr.clone());
-            res = f.await;
+        let sec_cfg = back_end.builder.security_mgr.get_config();
+        let is_plaintext = sec_cfg.ca_path.is_empty()
+            && sec_cfg.cert_path.is_empty()
+            && sec_cfg.key_path.is_empty();
+        let (fast_raft_enabled, cluster_id) = {
+            let cfg = back_end.builder.cfg.value();
+            (cfg.fast_raft_enabled(), cfg.cluster_id)
+        };
+        let mut res = if is_plaintext && fast_raft_enabled {
+            if let Some(status_addr) = back_end
+                .builder
+                .resolver
+                .resolve_status_addr(back_end.store_id)
+                .filter(|sa| {
+                    crate::server::fast_raft::is_valid_status_addr_for_peer(sa, &addr)
+                        && !crate::server::fast_raft::is_fallback_cached(back_end.store_id, sa)
+                })
+            {
+                let f = crate::server::fast_raft::spawn_fast_raft_sender(
+                    cluster_id,
+                    back_end.self_store_id,
+                    back_end.store_id,
+                    conn_id,
+                    addr.clone(),
+                    status_addr.clone(),
+                    back_end.queue.clone(),
+                    back_end.builder.cfg.clone(),
+                    back_end.builder.router.clone(),
+                    back_end.builder.snap_scheduler.clone(),
+                );
+                let out = f.await;
+                if matches!(out, Ok(RaftCallRes::Fallback) | Err(_)) {
+                    crate::server::fast_raft::record_fallback_cache(
+                        back_end.store_id,
+                        &status_addr,
+                    );
+                }
+                Some(out)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if res.is_none() || matches!(res, Some(Ok(RaftCallRes::Fallback) | Err(_))) {
+            let client = TikvClient::new(channel);
+            let f = back_end.batch_call(&client, addr.clone());
+            let mut grpc_res = f.await; // block here until the stream call is closed or aborted.
+            if grpc_res == Ok(RaftCallRes::Fallback) {
+                // If the call is setup successfully, it will never finish. Returning
+                // `UnImplemented` means the batch_call is not supported, we are probably
+                // connect to an old version of TiKV. So we need to fallback to use
+                // legacy API.
+                let f = back_end.call(&client, addr.clone());
+                grpc_res = f.await;
+            }
+            res = Some(grpc_res);
         }
+        let res = res.unwrap();
         match res {
             Ok(RaftCallRes::Fallback) => {
                 error!("connection fail"; "store_id" => back_end.store_id, "addr" => addr, "err" => "require fallback even with legacy API");
@@ -1033,6 +1200,14 @@ struct ConnectionPool {
     // time. Unlike `tombstone_stores`, entries are removed after resolution.
     not_found_stores: HashMap<u64, Instant>,
     store_allowlist: Vec<u64>,
+}
+
+impl Drop for ConnectionPool {
+    fn drop(&mut self) {
+        for conn_info in self.connections.values() {
+            conn_info.queue.set_conn_state(ConnState::Disconnected);
+        }
+    }
 }
 
 impl ConnectionPool {
@@ -1332,10 +1507,15 @@ where
                 }
                 continue;
             }
-            let l = self.pool.lock().unwrap();
-            if let Some(conn_info) = l.connections.get(id) {
+            let queue = {
+                let l = self.pool.lock().unwrap();
+                l.connections
+                    .get(id)
+                    .map(|conn_info| conn_info.queue.clone())
+            };
+            if let Some(queue) = queue {
                 counter += 1;
-                conn_info.queue.notify();
+                queue.notify();
             }
         }
         self.need_flush.clear();

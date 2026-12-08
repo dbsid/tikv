@@ -72,7 +72,12 @@ use tracing_active_tree::tree::formating::FormatFlat;
 
 use crate::{
     config::{ConfigController, LogLevel},
-    server::{Result, debug},
+    server::{
+        Result, debug,
+        fast_raft::{
+            FAST_RAFT_STREAM_PATH, FastRaftGate, FastRaftServerConfig, handle_upgrade_request,
+        },
+    },
     tikv_util::sys::thread::ThreadBuildWrapper,
 };
 
@@ -103,6 +108,8 @@ pub struct StatusServer<R> {
     grpc_service_mgr: GrpcServiceManager,
     in_memory_engine: Option<RegionCacheMemoryEngine>,
     force_partition_range_mgr: ForcePartitionRangeManager,
+    fast_raft: Option<FastRaftServerConfig>,
+    fast_raft_gate: Arc<FastRaftGate>,
 }
 
 impl<R> StatusServer<R>
@@ -142,7 +149,17 @@ where
             grpc_service_mgr,
             in_memory_engine,
             force_partition_range_mgr,
+            fast_raft: None,
+            fast_raft_gate: Arc::new(FastRaftGate::new()),
         })
+    }
+
+    pub fn set_fast_raft(&mut self, cfg: FastRaftServerConfig) {
+        self.fast_raft = Some(cfg);
+    }
+
+    pub fn fast_raft_gate(&self) -> Arc<FastRaftGate> {
+        Arc::clone(&self.fast_raft_gate)
     }
 
     fn dump_heap_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
@@ -455,6 +472,7 @@ where
     }
 
     pub fn stop(self) {
+        self.fast_raft_gate.stop();
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
     }
@@ -753,6 +771,15 @@ where
         let grpc_service_mgr = self.grpc_service_mgr.clone();
         let in_memory_engine = self.in_memory_engine.clone();
         let force_partition_range_mgr = self.force_partition_range_mgr.clone();
+        let is_plaintext = self.security_config.cert_path.is_empty()
+            && self.security_config.key_path.is_empty()
+            && self.security_config.ca_path.is_empty();
+        let fast_raft = if is_plaintext {
+            self.fast_raft.clone()
+        } else {
+            None
+        };
+        let fast_raft_gate = Arc::clone(&self.fast_raft_gate);
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -763,6 +790,8 @@ where
             let in_memory_engine = in_memory_engine.clone();
             let grpc_service_mgr = grpc_service_mgr.clone();
             let force_partition_range_mgr = force_partition_range_mgr.clone();
+            let fast_raft = fast_raft.clone();
+            let fast_raft_gate = fast_raft_gate.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
@@ -774,6 +803,8 @@ where
                     let grpc_service_mgr = grpc_service_mgr.clone();
                     let in_memory_engine = in_memory_engine.clone();
                     let force_partition_range_mgr = force_partition_range_mgr.clone();
+                    let fast_raft = fast_raft.clone();
+                    let fast_raft_gate = fast_raft_gate.clone();
                     async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
@@ -888,6 +919,14 @@ where
                             (_, path) if path.starts_with("/debug/dup-key") => {
                                 debug::handle_dup_key_debug(req)
                             }
+                            (Method::GET, FAST_RAFT_STREAM_PATH) => {
+                                if let Some(cfg) = fast_raft {
+                                    handle_upgrade_request(req, router, cfg, fast_raft_gate)
+                                } else {
+                                    is_unknown_path = true;
+                                    Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
+                                }
+                            }
                             _ => {
                                 is_unknown_path = true;
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
@@ -920,10 +959,11 @@ where
     pub fn start(&mut self, status_addr: String) -> Result<()> {
         let addr = SocketAddr::from_str(&status_addr)?;
 
-        let incoming = {
+        let mut incoming = {
             let _enter = self.thread_pool.enter();
             AddrIncoming::bind(&addr)
         }?;
+        incoming.set_nodelay(true);
         self.addr = Some(incoming.local_addr());
         if !self.security_config.cert_path.is_empty()
             && !self.security_config.key_path.is_empty()

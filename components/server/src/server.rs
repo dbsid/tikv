@@ -107,6 +107,7 @@ use tikv::{
         Server,
         config::{Config as ServerConfig, ServerConfigManager},
         debug::{Debugger, DebuggerImpl},
+        fast_raft::{FastRaftGate, FastRaftServerConfig},
         gc_worker::{AutoGcConfig, GcWorker},
         lock_manager::LockManager,
         raftkv::ReplicaReadLockChecker,
@@ -308,6 +309,7 @@ where
     grpc_service_mgr: GrpcServiceManager,
     snap_br_rejector: Option<Arc<PrepareDiskSnapObserver>>,
     force_partition_range_mgr: ForcePartitionRangeManager,
+    fast_raft_gate: Option<Arc<FastRaftGate>>,
 }
 
 struct TikvEngines<RocksEngine: KvEngine, ER: RaftEngine> {
@@ -528,6 +530,7 @@ where
             grpc_service_mgr: GrpcServiceManager::new(tx),
             snap_br_rejector: None,
             force_partition_range_mgr: ForcePartitionRangeManager::default(),
+            fast_raft_gate: None,
         }
     }
 
@@ -1671,6 +1674,24 @@ where
                     return;
                 }
             };
+            if self.core.config.server.fast_raft_enabled() {
+                if let Some(servers) = self.servers.as_ref() {
+                    status_server.set_fast_raft(FastRaftServerConfig::new(
+                        self.core.config.server.cluster_id,
+                        servers.raft_server.id(),
+                        Arc::new(DefaultGrpcMessageFilter::new(
+                            self.core.config.server.reject_messages_on_memory_ratio,
+                        )),
+                        self.core
+                            .config
+                            .server
+                            .max_grpc_send_msg_len
+                            .saturating_mul(2)
+                            .max(64 * 1024 * 1024),
+                    ));
+                    self.fast_raft_gate = Some(status_server.fast_raft_gate());
+                }
+            }
             // Start the status server.
             if let Err(e) = status_server.start(self.core.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");
@@ -1698,6 +1719,9 @@ where
     fn stop(self) {
         tikv_util::thread_group::mark_shutdown();
         self.prepare_stop();
+        if let Some(gate) = self.fast_raft_gate.as_ref() {
+            gate.stop();
+        }
         let mut servers = self.servers.unwrap();
         servers
             .server
@@ -1717,6 +1741,9 @@ where
     }
 
     fn pause(&mut self) {
+        if let Some(gate) = self.fast_raft_gate.as_ref() {
+            gate.set_paused(true);
+        }
         let server = self.servers.as_mut().unwrap();
         if let Err(e) = server.server.pause() {
             warn!(
@@ -1727,6 +1754,9 @@ where
     }
 
     fn resume(&mut self) {
+        if let Some(gate) = self.fast_raft_gate.as_ref() {
+            gate.set_paused(false);
+        }
         let server = self.servers.as_mut().unwrap();
         if let Err(e) = server.server.resume() {
             warn!(
