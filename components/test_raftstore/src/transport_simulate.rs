@@ -263,7 +263,7 @@ impl<C: LocalReadRouter<RocksEngine>> LocalReadRouter<RocksEngine> for SimulateT
 
     fn try_read_local_snap_fast(
         &mut self,
-        read_id: Option<raftstore::store::ThreadReadId>,
+        read_id: Option<tikv_util::time::ThreadReadId>,
         req: &raftstore::router::LocalSnapRequest,
     ) -> Option<raftstore::store::RegionSnapshot<RocksSnapshot>> {
         self.ch.try_read_local_snap_fast(read_id, req)
