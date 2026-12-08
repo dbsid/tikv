@@ -4,6 +4,7 @@
 use std::{
     cell::Cell,
     fmt::{self, Display, Formatter},
+    num::NonZeroU64,
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -36,7 +37,7 @@ use crate::{
     Error, Result,
     coprocessor::CoprocessorHost,
     errors::RAFTSTORE_IS_BUSY,
-    router::ReadContext,
+    router::{LocalSnapRequest, ReadContext},
     store::{
         Callback, CasualMessage, CasualRouter, Peer, ProposalRouter, RaftCommand, ReadCallback,
         ReadResponse, RegionSnapshot, RequestInspector, RequestPolicy, TxnExt, cmd_resp,
@@ -288,6 +289,16 @@ where
             self.snap_cache.snapshot.clone()
         } else {
             self.snapshot.clone()
+        }
+    }
+
+    // Moves the owned snapshot when `read_id` is None to avoid an extra Arc
+    // refcount bump/drop.
+    fn take_snapshot(&mut self) -> Option<Arc<E::Snapshot>> {
+        if self.read_id.is_some() {
+            self.snap_cache.snapshot.clone()
+        } else {
+            self.snapshot.take()
         }
     }
 }
@@ -1272,50 +1283,102 @@ where
         maybe_tls_local_read_metrics_flush();
     }
 
-    /// Tries to satisfy a leader-lease read synchronously on the calling thread.
-    /// Returns `None` without redirecting to raftstore whenever a local leader
-    /// lease read is not possible, so the caller can fall back to the normal
-    /// asynchronous read path.
+    /// Zero-protobuf synchronous leader-lease snapshot fast path.
+    /// Returns `None` whenever validation, lease, or flashback checks cannot be
+    /// satisfied locally so the caller falls back to the normal async path.
     #[inline]
-    pub fn try_read_local(
+    pub fn try_read_local_snap_fast(
         &mut self,
-        ctx: &ReadContext,
-        req: &RaftCmdRequest,
-    ) -> Option<ReadResponse<E::Snapshot>> {
-        let res = match self.pre_propose_raft_command(req) {
-            Ok(Some((mut delegate, RequestPolicy::ReadLocal))) => {
-                let mut snap_updated = false;
-                let last_valid_ts = delegate.last_valid_ts;
-                if let Some(mut response) = self.try_local_leader_read(
-                    ctx,
-                    req,
-                    &mut delegate,
-                    &mut snap_updated,
-                    last_valid_ts,
-                ) {
-                    TLS_LOCAL_READ_METRICS.with(|m| {
-                        let m = m.borrow_mut();
-                        m.local_received_requests.inc();
-                        m.local_executed_requests.inc();
-                        if !snap_updated {
-                            m.local_executed_snapshot_cache_hit.inc();
-                        }
-                    });
-                    cmd_resp::bind_term(&mut response.response, delegate.term);
-                    if let Some(snap) = response.snapshot.as_mut() {
-                        snap.txn_ext = Some(delegate.txn_ext.clone());
-                        snap.bucket_meta = delegate.bucket_meta.clone();
-                    }
-                    response.txn_extra_op = delegate.txn_extra_op.load();
-                    Some(response)
-                } else {
-                    None
-                }
+        read_id: Option<ThreadReadId>,
+        req: &LocalSnapRequest,
+    ) -> Option<RegionSnapshot<E::Snapshot>> {
+        if self.local_reader.store_id.get().is_none() {
+            let store_id = self.local_reader.store_meta.store_id();
+            self.local_reader.store_id.set(store_id);
+        }
+        let store_id = self.local_reader.store_id.get()?;
+        if req.store_id != store_id {
+            return None;
+        }
+
+        let mut delegate = self.local_reader.get_delegate(req.region_id)?;
+        fail_point!("localreader_on_find_delegate");
+
+        if req.peer_id != delegate.peer_id {
+            return None;
+        }
+        if req.term != 0 && delegate.term > req.term.saturating_add(1) {
+            return None;
+        }
+        if !req.has_epoch || req.epoch_version != delegate.region.get_region_epoch().get_version() {
+            return None;
+        }
+        match find_peer_by_id(&delegate.region, delegate.peer_id) {
+            Some(peer) if !peer.is_witness => {}
+            _ => return None,
+        }
+        if delegate.wait_data {
+            return None;
+        }
+        if delegate.region.is_in_flashback || delegate.region.flashback_start_ts > 0 {
+            return None;
+        }
+
+        fail_point!("perform_read_index", |_| None);
+        let force_local = (|| {
+            fail_point!("perform_read_local", |_| true);
+            false
+        })();
+        if !force_local
+            && (delegate.applied_term != delegate.term || delegate.leader_lease.is_none())
+        {
+            return None;
+        }
+
+        let last_valid_ts = delegate.last_valid_ts;
+        let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, read_id);
+        let snap_updated =
+            local_read_ctx.maybe_update_snapshot(delegate.get_tablet(), last_valid_ts);
+        let snapshot_ts = local_read_ctx.snapshot_ts()?;
+        // Inline lease validation without incrementing reject_reason metrics so
+        // the fallback `LocalReader::read` records any rejection exactly once.
+        let in_lease = force_local
+            || delegate.leader_lease.as_ref().is_some_and(|lease| {
+                lease.term() == delegate.term
+                    && lease.inspect(Some(snapshot_ts)) == LeaseState::Valid
+            });
+        if !in_lease {
+            return None;
+        }
+        fail_point!("after_pass_lease_check");
+
+        let region = Arc::clone(&delegate.region);
+        let mut snapshot = RegionSnapshot::from_snapshot(local_read_ctx.take_snapshot()?, region);
+        if let Some(read_ts) = req.start_ts {
+            let seqno = snapshot.get_snapshot().sequence_number();
+            if let Some(observed_snap) =
+                self.host.on_snapshot(snapshot.get_region(), read_ts, seqno)
+            {
+                snapshot.set_observed_snapshot(observed_snap);
             }
-            _ => None,
-        };
+        }
+        delegate.maybe_renew_lease_advance(&self.router, snapshot_ts);
+
+        snapshot.txn_ext = Some(delegate.txn_ext.clone());
+        snapshot.bucket_meta = delegate.bucket_meta.clone();
+        snapshot.term = NonZeroU64::new(delegate.term);
+        snapshot.txn_extra_op = delegate.txn_extra_op.load();
+
+        TLS_LOCAL_READ_METRICS.with(|m| {
+            let m = m.borrow_mut();
+            m.local_received_requests.inc();
+            m.local_executed_requests.inc();
+            if !snap_updated {
+                m.local_executed_snapshot_cache_hit.inc();
+            }
+        });
         maybe_tls_local_read_metrics_flush();
-        res
+        Some(snapshot)
     }
 
     pub fn release_snapshot_cache(&mut self) {
@@ -2595,5 +2658,219 @@ mod tests {
                 .get_error()
                 .has_data_is_not_ready()
         );
+    }
+
+    #[test]
+    fn test_try_read_local_snap_fast() {
+        let store_id = 2;
+        let store_meta = Arc::new(Mutex::new(StoreMeta::new(0)));
+        let (_tmp, mut reader, _rx) =
+            new_reader("test-local-snap-fast", store_id, store_meta.clone());
+
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        let prs = new_peers(store_id, vec![2, 3, 4]);
+        region.set_peers(prs.clone().into());
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_conf_ver(1);
+        epoch.set_version(3);
+        region.set_region_epoch(epoch);
+        let leader = prs[0].clone();
+        let term = 6;
+
+        let base_req = LocalSnapRequest {
+            region_id: 1,
+            peer_id: leader.get_id(),
+            store_id,
+            term,
+            epoch_version: 3,
+            has_epoch: true,
+            start_ts: Some(100),
+        };
+
+        // Unregistered region returns None.
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+
+        // Register delegate with valid lease, metadata, and extra op.
+        let mut lease = Lease::new(Duration::seconds(10), Duration::milliseconds(250));
+        lease.renew(monotonic_raw_now());
+        let remote = lease.maybe_new_remote_lease(term).unwrap();
+        let read_progress = Arc::new(RegionReadProgress::new(&region, 1, 1, 1));
+        let bucket_meta = Arc::new(BucketMeta {
+            region_id: 1,
+            region_epoch: Default::default(),
+            version: 7,
+            keys: vec![vec![], vec![]],
+            sizes: vec![0],
+        });
+        {
+            let mut meta = store_meta.lock().unwrap();
+            let delegate = ReadDelegate {
+                tag: String::new(),
+                region: Arc::new(region.clone()),
+                peer_id: leader.get_id(),
+                term,
+                applied_term: term,
+                leader_lease: Some(remote),
+                last_valid_ts: Timespec::new(0, 0),
+                txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::ReadOldValue)),
+                txn_ext: Arc::new(TxnExt::default()),
+                read_progress,
+                pending_remove: false,
+                wait_data: false,
+                track_ver: TrackVer::new(),
+                bucket_meta: Some(bucket_meta.clone()),
+            };
+            meta.readers.insert(1, delegate);
+        }
+
+        // Happy path without read_id: owns unique Arc<Snapshot> and propagates
+        // metadata.
+        let snap = reader.try_read_local_snap_fast(None, &base_req).unwrap();
+        assert_eq!(snap.term, NonZeroU64::new(term));
+        assert!(snap.txn_ext.is_some());
+        assert_eq!(snap.txn_extra_op, TxnExtraOp::ReadOldValue);
+        assert_eq!(snap.bucket_meta.as_ref().unwrap().version, 7);
+        assert_eq!(snap.get_region().get_id(), 1);
+        let _ = snap.get_snapshot().sequence_number();
+
+        // Happy path with read_id: caches snapshot across consecutive calls.
+        let rid = ThreadReadId::new();
+        let snap1 = reader
+            .try_read_local_snap_fast(Some(rid.clone()), &base_req)
+            .unwrap();
+        let snap2 = reader
+            .try_read_local_snap_fast(Some(rid), &base_req)
+            .unwrap();
+        assert_eq!(
+            snap1.get_snapshot().sequence_number(),
+            snap2.get_snapshot().sequence_number()
+        );
+        reader.release_snapshot_cache();
+
+        // Validation guards.
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        store_id: store_id + 1,
+                        ..base_req
+                    },
+                )
+                .is_none()
+        );
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        peer_id: leader.get_id() + 10,
+                        ..base_req
+                    },
+                )
+                .is_none()
+        );
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        term: term - 2,
+                        ..base_req
+                    },
+                )
+                .is_none()
+        );
+        // u64::MAX term must not overflow.
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        term: u64::MAX,
+                        ..base_req
+                    },
+                )
+                .is_some()
+        );
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        has_epoch: false,
+                        ..base_req
+                    },
+                )
+                .is_none()
+        );
+        assert!(
+            reader
+                .try_read_local_snap_fast(
+                    None,
+                    &LocalSnapRequest {
+                        epoch_version: 99,
+                        ..base_req
+                    },
+                )
+                .is_none()
+        );
+
+        // wait_data, flashback, applied_term mismatch, witness, and expired lease all
+        // return None.
+        {
+            let mut meta = store_meta.lock().unwrap();
+            meta.readers
+                .get_mut(&1)
+                .unwrap()
+                .update(Progress::WaitData(true));
+        }
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+        {
+            let mut meta = store_meta.lock().unwrap();
+            meta.readers
+                .get_mut(&1)
+                .unwrap()
+                .update(Progress::WaitData(false));
+            let mut fb_region = region.clone();
+            fb_region.set_is_in_flashback(true);
+            meta.readers
+                .get_mut(&1)
+                .unwrap()
+                .update(Progress::Region(fb_region));
+        }
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+        {
+            let mut meta = store_meta.lock().unwrap();
+            let mut witness_region = region.clone();
+            witness_region.mut_peers()[0].set_is_witness(true);
+            meta.readers
+                .get_mut(&1)
+                .unwrap()
+                .update(Progress::Region(witness_region));
+        }
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+        {
+            let mut meta = store_meta.lock().unwrap();
+            let d = meta.readers.get_mut(&1).unwrap();
+            d.update(Progress::Region(region.clone()));
+            d.update(Progress::AppliedTerm(term - 1));
+        }
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+
+        // Expired lease returns None without incrementing reject_reason.lease_expire.
+        {
+            let mut meta = store_meta.lock().unwrap();
+            let d = meta.readers.get_mut(&1).unwrap();
+            d.update(Progress::AppliedTerm(term));
+            lease.expire();
+        }
+        let expire_before =
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.lease_expire.get());
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_none());
+        let expire_after =
+            TLS_LOCAL_READ_METRICS.with(|m| m.borrow().reject_reason.lease_expire.get());
+        assert_eq!(expire_before, expire_after);
     }
 }

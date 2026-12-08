@@ -18,7 +18,7 @@ use crate::{
     DiscardReason, Error as RaftStoreError, Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, LocalReader, PeerMsg, RaftCmdExtraOpts, RaftCommand,
-        ReadResponse, SignificantMsg, StoreMsg, StoreRouter,
+        RegionSnapshot, SignificantMsg, StoreMsg, StoreRouter,
         fsm::{ChangeObserver, RaftRouter},
         transport::{CasualRouter, ProposalRouter, SignificantRouter},
     },
@@ -129,6 +129,17 @@ impl ReadContext {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LocalSnapRequest {
+    pub region_id: u64,
+    pub peer_id: u64,
+    pub store_id: u64,
+    pub term: u64,
+    pub epoch_version: u64,
+    pub has_epoch: bool,
+    pub start_ts: Option<u64>,
+}
+
 pub trait LocalReadRouter<EK>: Send + Clone
 where
     EK: KvEngine,
@@ -140,11 +151,11 @@ where
         cb: Callback<EK::Snapshot>,
     ) -> RaftStoreResult<()>;
 
-    fn try_read_local(
+    fn try_read_local_snap_fast(
         &mut self,
-        _ctx: &ReadContext,
-        _req: &RaftCmdRequest,
-    ) -> Option<ReadResponse<EK::Snapshot>> {
+        _read_id: Option<ThreadReadId>,
+        _req: &LocalSnapRequest,
+    ) -> Option<RegionSnapshot<EK::Snapshot>> {
         None
     }
 
@@ -285,12 +296,12 @@ impl<EK: KvEngine, ER: RaftEngine> LocalReadRouter<EK> for ServerRaftStoreRouter
         Ok(())
     }
 
-    fn try_read_local(
+    fn try_read_local_snap_fast(
         &mut self,
-        ctx: &ReadContext,
-        req: &RaftCmdRequest,
-    ) -> Option<ReadResponse<EK::Snapshot>> {
-        self.local_reader.try_read_local(ctx, req)
+        read_id: Option<ThreadReadId>,
+        req: &LocalSnapRequest,
+    ) -> Option<RegionSnapshot<EK::Snapshot>> {
+        self.local_reader.try_read_local_snap_fast(read_id, req)
     }
 
     fn release_snapshot_cache(&mut self) {

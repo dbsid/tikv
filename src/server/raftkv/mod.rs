@@ -46,7 +46,7 @@ use raftstore::{
         dispatcher::BoxReadIndexObserver,
     },
     errors::Error as RaftServerError,
-    router::{LocalReadRouter, RaftStoreRouter, ReadContext},
+    router::{LocalReadRouter, LocalSnapRequest, RaftStoreRouter, ReadContext},
     store::{
         self, Callback as StoreCallback, RaftCmdExtraOpts, ReadIndexContext, ReadResponse,
         RegionSnapshot, StoreMsg, WriteResponse, util::encode_start_ts_into_flag_data,
@@ -764,6 +764,7 @@ where
     E: KvEngine,
     S: RaftStoreRouter<E> + LocalReadRouter<E> + 'static,
 {
+    fail_point!("raftkv_async_snapshot_err", |_| None);
     if ctx.pb_ctx.get_stale_read()
         || ctx.pb_ctx.get_replica_read()
         || ctx.extra_region_override.is_some()
@@ -771,33 +772,26 @@ where
     {
         return None;
     }
-    let mut req = Request::default();
-    req.set_cmd_type(CmdType::Snap);
-    let mut header = new_request_header(ctx.pb_ctx, None);
-    let need_encoded_start_ts = ctx.start_ts.is_none_or(|ts| !ts.is_zero());
-    if need_encoded_start_ts {
-        encode_start_ts_into_flag_data(&mut header, ctx.start_ts.unwrap_or_default().into_inner());
-    }
-    let mut cmd = RaftCmdRequest::default();
-    cmd.set_header(header);
-    cmd.set_requests(vec![req].into());
+    let req = LocalSnapRequest {
+        region_id: ctx.pb_ctx.get_region_id(),
+        peer_id: ctx.pb_ctx.get_peer().get_id(),
+        store_id: ctx.pb_ctx.get_peer().get_store_id(),
+        term: ctx.pb_ctx.get_term(),
+        epoch_version: ctx.pb_ctx.get_region_epoch().get_version(),
+        has_epoch: ctx.pb_ctx.has_region_epoch(),
+        start_ts: ctx.start_ts.map(|ts| ts.into_inner()),
+    };
 
     let begin_instant = Instant::now();
-    let read_ctx = ReadContext::new(ctx.read_id.clone(), ctx.start_ts.map(|ts| ts.into_inner()));
-    let read_resp = router.try_read_local(&read_ctx, &cmd)?;
-    match on_read_result(read_resp) {
-        Ok(CmdRes::Snap(s)) => {
-            let elapse = begin_instant.saturating_elapsed_secs();
-            ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
-            ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
-            ASYNC_REQUESTS_DURATIONS_VEC
-                .snapshot_local_read
-                .observe(elapse);
-            ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
-            Some(Ok(s))
-        }
-        _ => None,
-    }
+    let s = router.try_read_local_snap_fast(ctx.read_id.clone(), &req)?;
+    let elapse = begin_instant.saturating_elapsed_secs();
+    ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
+    ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
+    ASYNC_REQUESTS_DURATIONS_VEC
+        .snapshot_local_read
+        .observe(elapse);
+    ASYNC_REQUESTS_DURATIONS_VEC.snapshot.observe(elapse);
+    Some(Ok(s))
 }
 
 fn async_snapshot<E, S>(
