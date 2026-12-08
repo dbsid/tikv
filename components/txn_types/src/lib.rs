@@ -12,7 +12,8 @@ use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::kvrpcpb;
 pub use lock::{
     Lock, LockInfoExt, LockOrSharedLocks, LockType, PessimisticLock, SharedLocks, TxnLockRef,
-    check_ts_conflict, check_ts_conflict_for_replica_read, decode_lock_start_ts, decode_lock_type,
+    check_ts_conflict, check_ts_conflict_for_replica_read, check_ts_conflict_rc_one_pc,
+    decode_lock_start_ts, decode_lock_type,
     parse_lock,
 };
 use thiserror::Error;

@@ -475,6 +475,31 @@ pub fn check_ts_conflict(
     }
 }
 
+/// Checks whether an in-memory 1PC lock blocks a Read Committed (`Rc`) read.
+/// An async-apply 1PC transaction may return `Committed` to its client before
+/// its committed write is applied to RocksDB while holding its in-memory lock
+/// (`use_one_pc = true`). Blocking `Rc` readers on `lock.use_one_pc` with
+/// `lock.ts <= ts` preserves linearizability even under `IsolationLevel::Rc`.
+pub fn check_ts_conflict_rc_one_pc(
+    lock: &Lock,
+    key: &Key,
+    ts: TimeStamp,
+    bypass_locks: &TsSet,
+) -> Result<()> {
+    if !lock.use_one_pc
+        || lock.lock_type == LockType::Lock
+        || lock.ts > ts
+        || lock.min_commit_ts > ts
+        || bypass_locks.contains(lock.ts)
+    {
+        return Ok(());
+    }
+    let raw_key = key.to_raw()?;
+    Err(Error::from(ErrorInner::KeyIsLocked(
+        lock.clone().into_lock_info(raw_key),
+    )))
+}
+
 pub fn check_ts_conflict_for_replica_read(
     lock_or_shared_locks: Cow<'_, LockOrSharedLocks>,
     key: &Key,
@@ -2191,5 +2216,39 @@ mod tests {
             format!("{}", result.unwrap_err()),
             "invalid operation: lock #10 does not exist in SharedLocks"
         );
+    }
+
+    #[test]
+    fn test_check_ts_conflict_rc_one_pc() {
+        let key = Key::from_raw(b"k1");
+        let empty_bypass = TsSet::Empty;
+
+        let mut lock = Lock::new(
+            LockType::Put,
+            b"k1".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            1,
+            20.into(),
+            false,
+        );
+        // Non-1PC lock never blocks RC reads.
+        check_ts_conflict_rc_one_pc(&lock, &key, 30.into(), &empty_bypass).unwrap();
+
+        lock.use_one_pc = true;
+        // Blocks when ts >= lock.ts and ts >= lock.min_commit_ts.
+        assert!(check_ts_conflict_rc_one_pc(&lock, &key, 20.into(), &empty_bypass).is_err());
+        assert!(check_ts_conflict_rc_one_pc(&lock, &key, 30.into(), &empty_bypass).is_err());
+        // Does not block when min_commit_ts > ts or lock.ts > ts.
+        check_ts_conflict_rc_one_pc(&lock, &key, 15.into(), &empty_bypass).unwrap();
+        check_ts_conflict_rc_one_pc(&lock, &key, 5.into(), &empty_bypass).unwrap();
+        // Bypassed lock does not block.
+        let bypass = TsSet::from_u64s(vec![10]);
+        check_ts_conflict_rc_one_pc(&lock, &key, 30.into(), &bypass).unwrap();
+        // LockType::Lock does not change value and does not block RC reads.
+        lock.lock_type = LockType::Lock;
+        check_ts_conflict_rc_one_pc(&lock, &key, 30.into(), &empty_bypass).unwrap();
     }
 }

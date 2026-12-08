@@ -978,12 +978,12 @@ impl<E: Engine> Endpoint<E> {
         Either::Right(fut)
     }
 
-    /// Polls a coprocessor request future synchronously on the calling thread up
-    /// to `MAX_SYNC_POLLS` cooperative self-wakes. Returns `None` if the future
-    /// genuinely blocks (not self-woken) or exceeds the poll budget, replacing
-    /// the thread-local waker on non-self-woken `Pending` so any late external
-    /// wake (e.g. from a dynamically enabled quota timer) cannot race with
-    /// subsequent calls.
+    /// Polls a coprocessor request future synchronously on the calling thread
+    /// up to `MAX_SYNC_POLLS` cooperative self-wakes. Returns `None` if the
+    /// future genuinely blocks (not self-woken) or exceeds the poll budget,
+    /// replacing the thread-local waker on non-self-woken `Pending` so any
+    /// late external wake (e.g. from a dynamically enabled quota timer)
+    /// cannot race with subsequent calls.
     fn poll_cop_future_sync<Fut, T>(
         mut fut: std::pin::Pin<Box<Fut>>,
         deadline: &Deadline,
@@ -1320,10 +1320,11 @@ impl<E: Engine> Endpoint<E> {
         Some(resp)
     }
 
-    /// Zero-outer-protobuf counterpart of [`Self::try_handle_unary_request_sync`].
-    /// Returns `None` on any fallback condition (non-DAG, busy/throttled, lease
-    /// miss, paging `range`, region/lock/other error, or heavy scan) so the
-    /// caller falls back to the standard protobuf path.
+    /// Zero-outer-protobuf counterpart of
+    /// [`Self::try_handle_unary_request_sync`]. Returns `None` on any
+    /// fallback condition (non-DAG, busy/throttled, lease miss, paging
+    /// `range`, region/lock/other error, or heavy scan) so the caller falls
+    /// back to the standard protobuf path.
     pub fn try_handle_unary_request_sync_fast(
         &self,
         engine: &mut E,
@@ -1999,6 +2000,23 @@ fn check_memory_locks_for_ranges(
         MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
             .unlocked
             .observe(begin_instant.saturating_elapsed().as_secs_f64());
+    } else if req_ctx.context.get_isolation_level() == kvrpcpb::IsolationLevel::Rc
+        && concurrency_manager.has_one_pc_locks()
+    {
+        for range in key_ranges {
+            let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
+            let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
+            concurrency_manager
+                .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
+                    txn_types::check_ts_conflict_rc_one_pc(
+                        lock,
+                        key,
+                        start_ts,
+                        &req_ctx.bypass_locks,
+                    )
+                })
+                .map_err(MvccError::from)?;
+        }
     }
     Ok(())
 }

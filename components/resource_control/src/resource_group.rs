@@ -804,25 +804,41 @@ impl ResourceGroupManager {
     }
 
     pub fn consume_penalty(&self, ctx: &ResourceControlContext, request_source: &str) {
+        let penalty = ctx.get_penalty();
+        self.consume_penalty_raw(
+            ctx.get_resource_group_name(),
+            penalty.total_cpu_time_ms,
+            penalty.write_bytes,
+            request_source,
+        );
+    }
+
+    pub fn consume_penalty_raw(
+        &self,
+        group_name: &str,
+        total_cpu_time_ms: f64,
+        write_bytes: f64,
+        request_source: &str,
+    ) {
         for controller in self.registry.read().iter() {
             // FIXME: Should consume CPU time for read controller and write bytes for write
             // controller, once CPU process time of scheduler worker is tracked. Currently,
             // we consume write bytes for read controller as the
             // order of magnitude of CPU time and write bytes is similar.
             controller.consume(
-                ctx.resource_group_name.as_bytes(),
+                group_name.as_bytes(),
                 ResourceConsumeType::CpuTime(Duration::from_nanos(
-                    (ctx.get_penalty().total_cpu_time_ms * 1_000_000.0) as u64,
+                    (total_cpu_time_ms * 1_000_000.0) as u64,
                 )),
             );
             controller.consume(
-                ctx.resource_group_name.as_bytes(),
-                ResourceConsumeType::IoBytes(ctx.get_penalty().write_bytes as u64),
+                group_name.as_bytes(),
+                ResourceConsumeType::IoBytes(write_bytes as u64),
             );
         }
         // The one place that runs once per request, before admission control.
-        if !self.is_background_request(ctx.get_resource_group_name(), request_source) {
-            self.charge_request_base_cost(&ctx.resource_group_name);
+        if !self.is_background_request(group_name, request_source) {
+            self.charge_request_base_cost(group_name);
         }
     }
 

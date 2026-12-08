@@ -43,7 +43,7 @@ pub fn prewrite<S: Snapshot>(
     pessimistic_action: PrewriteRequestPessimisticAction,
     expected_for_update_ts: Option<TimeStamp>,
 ) -> Result<(TimeStamp, OldValue)> {
-    prewrite_with_generation(
+    prewrite_inner(
         txn,
         reader,
         txn_props,
@@ -52,6 +52,34 @@ pub fn prewrite<S: Snapshot>(
         pessimistic_action,
         expected_for_update_ts,
         0,
+        None,
+    )
+}
+
+/// Prewrite a single mutation with an optional expected previous committed
+/// `Put` timestamp. When `expected_prev_commit_ts` is `Some(ts)`, the latest
+/// committed Put/Delete write record on the key must be a `Put` with
+/// `commit_ts == ts`, otherwise `WriteConflict` is returned.
+pub fn prewrite_with_expected_commit_ts<S: Snapshot>(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<S>,
+    txn_props: &TransactionProperties<'_>,
+    mutation: Mutation,
+    secondary_keys: &Option<Vec<Vec<u8>>>,
+    pessimistic_action: PrewriteRequestPessimisticAction,
+    expected_for_update_ts: Option<TimeStamp>,
+    expected_prev_commit_ts: Option<TimeStamp>,
+) -> Result<(TimeStamp, OldValue)> {
+    prewrite_inner(
+        txn,
+        reader,
+        txn_props,
+        mutation,
+        secondary_keys,
+        pessimistic_action,
+        expected_for_update_ts,
+        0,
+        expected_prev_commit_ts,
     )
 }
 
@@ -64,6 +92,30 @@ pub fn prewrite_with_generation<S: Snapshot>(
     pessimistic_action: PrewriteRequestPessimisticAction,
     expected_for_update_ts: Option<TimeStamp>,
     generation: u64,
+) -> Result<(TimeStamp, OldValue)> {
+    prewrite_inner(
+        txn,
+        reader,
+        txn_props,
+        mutation,
+        secondary_keys,
+        pessimistic_action,
+        expected_for_update_ts,
+        generation,
+        None,
+    )
+}
+
+fn prewrite_inner<S: Snapshot>(
+    txn: &mut MvccTxn,
+    reader: &mut SnapshotReader<S>,
+    txn_props: &TransactionProperties<'_>,
+    mutation: Mutation,
+    secondary_keys: &Option<Vec<Vec<u8>>>,
+    pessimistic_action: PrewriteRequestPessimisticAction,
+    expected_for_update_ts: Option<TimeStamp>,
+    generation: u64,
+    expected_prev_commit_ts: Option<TimeStamp>,
 ) -> Result<(TimeStamp, OldValue)> {
     let mut mutation =
         PrewriteMutation::from_mutation(mutation, secondary_keys, pessimistic_action, txn_props)?;
@@ -189,11 +241,84 @@ pub fn prewrite_with_generation<S: Snapshot>(
     }
 
     // Note that the `prev_write` may have invalid GC fence.
-    let (mut prev_write, mut prev_write_loaded) = if !mutation.skip_constraint_check() {
-        (mutation.check_for_newer_version(reader)?, true)
-    } else {
-        (None, false)
-    };
+    let (mut prev_write, mut prev_write_loaded) =
+        if !mutation.skip_constraint_check() || expected_prev_commit_ts.is_some() {
+            (mutation.check_for_newer_version(reader)?, true)
+        } else {
+            (None, false)
+        };
+
+    if let Some(exp_ts) = expected_prev_commit_ts {
+        // Speculative read verification: ensure the latest committed Put/Delete
+        // write record on the key is a valid (non-GC-fenced) Put with
+        // commit_ts == exp_ts. On the happy path `prev_write` is already that
+        // exact record (zero extra I/O).
+        let matched = matches!(
+            &prev_write,
+            Some((w, ts))
+                if w.write_type == WriteType::Put
+                    && *ts == exp_ts
+                    && w.as_ref().check_gc_fence_as_latest_version(TimeStamp::max())
+        );
+        if !matched {
+            let mut cur = prev_write.as_ref().map(|(w, ts)| (w.clone(), *ts));
+            loop {
+                match cur {
+                    Some((ref w, ts))
+                        if w.write_type == WriteType::Lock
+                            || w.write_type == WriteType::Rollback =>
+                    {
+                        cur = match w.last_change {
+                            LastChange::NotExist => None,
+                            LastChange::Exist { last_change_ts, .. } if last_change_ts < ts => {
+                                reader
+                                    .seek_write(&mutation.key, last_change_ts)?
+                                    .map(|(ts2, w2)| (w2, ts2))
+                            }
+                            _ => {
+                                if ts.is_zero() {
+                                    None
+                                } else {
+                                    reader
+                                        .seek_write(&mutation.key, ts.prev())?
+                                        .map(|(ts2, w2)| (w2, ts2))
+                                }
+                            }
+                        };
+                    }
+                    Some((ref w, ts)) => {
+                        if w.write_type != WriteType::Put
+                            || ts != exp_ts
+                            || !w
+                                .as_ref()
+                                .check_gc_fence_as_latest_version(TimeStamp::max())
+                        {
+                            MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
+                            mutation.write_conflict_error(
+                                w,
+                                ts,
+                                WriteConflictReason::Optimistic,
+                            )?;
+                        }
+                        prev_write = cur;
+                        break;
+                    }
+                    None => {
+                        MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
+                        return Err(ErrorInner::WriteConflict {
+                            start_ts: txn_props.start_ts,
+                            conflict_start_ts: TimeStamp::zero(),
+                            conflict_commit_ts: TimeStamp::zero(),
+                            key: mutation.key.to_raw()?,
+                            primary: txn_props.primary.to_vec(),
+                            reason: WriteConflictReason::Optimistic,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
 
     // Check assertion if necessary. There are couple of different cases:
     // * If the write is already loaded, then assertion can be checked without
@@ -3178,5 +3303,110 @@ pub mod tests {
             "{:?}",
             err
         );
+    }
+
+    #[test]
+    fn test_prewrite_expected_prev_commit_ts() {
+        use crate::storage::{
+            kv::Engine,
+            txn::{
+                actions::tests::{
+                    must_prewrite_delete, must_prewrite_lock, must_prewrite_put, must_rollback,
+                },
+                tests::must_commit,
+            },
+        };
+
+        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
+        let k = b"k_spec";
+
+        let try_spec_prewrite = |engine: &mut crate::storage::kv::RocksEngine,
+                                 start_ts: u64,
+                                 expected_ts: u64|
+         -> Result<()> {
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let cm = ConcurrencyManager::new_for_test(TimeStamp::from(start_ts));
+            let mut txn = MvccTxn::new(TimeStamp::from(start_ts), cm);
+            let mut reader = SnapshotReader::new(TimeStamp::from(start_ts), snapshot, true);
+            let props = optimistic_txn_props(k, TimeStamp::from(start_ts));
+            prewrite_with_expected_commit_ts(
+                &mut txn,
+                &mut reader,
+                &props,
+                Mutation::make_put(Key::from_raw(k), b"v_new".to_vec()),
+                &None,
+                SkipPessimisticCheck,
+                None,
+                Some(TimeStamp::from(expected_ts)),
+            )?;
+            Ok(())
+        };
+
+        // 1. Key does not exist yet: expecting commit_ts=10 must return WriteConflict.
+        let err = try_spec_prewrite(&mut engine, 20, 10).unwrap_err();
+        assert!(matches!(err, Error(box ErrorInner::WriteConflict { .. })));
+
+        // 2. Commit Put at ts=10 -> expecting 10 at start_ts=20 succeeds.
+        must_prewrite_put(&mut engine, k, b"v1", k, 5);
+        must_commit(&mut engine, k, 5, 10);
+        try_spec_prewrite(&mut engine, 20, 10).unwrap();
+
+        // 3. Rollback & Lock writes after ts=10 do not change the row value: expecting
+        //    10 at start_ts=30 must still succeed!
+        must_rollback(&mut engine, k, 12, false);
+        must_prewrite_lock(&mut engine, k, k, 14);
+        must_commit(&mut engine, k, 14, 15);
+        try_spec_prewrite(&mut engine, 30, 10).unwrap();
+
+        // 4. Concurrent Put committed at ts=25 (< start_ts=30): expecting old ts=10
+        //    MUST return WriteConflict (prevents lost update!).
+        must_prewrite_put(&mut engine, k, b"v2", k, 22);
+        must_commit(&mut engine, k, 22, 25);
+        let err = try_spec_prewrite(&mut engine, 30, 10).unwrap_err();
+        assert!(matches!(
+            err,
+            Error(box ErrorInner::WriteConflict { conflict_commit_ts, .. }) if conflict_commit_ts == TimeStamp::from(25)
+        ));
+        // Expecting the actual latest Put ts=25 succeeds.
+        try_spec_prewrite(&mut engine, 30, 25).unwrap();
+
+        // 5. Concurrent Delete committed at ts=35 (< start_ts=40): expecting ts=25 MUST
+        //    return WriteConflict.
+        must_prewrite_delete(&mut engine, k, k, 32);
+        must_commit(&mut engine, k, 32, 35);
+        let err = try_spec_prewrite(&mut engine, 40, 25).unwrap_err();
+        assert!(matches!(err, Error(box ErrorInner::WriteConflict { .. })));
+
+        // 6. GC-fenced Put (even if gc_fence > start_ts) MUST return WriteConflict.
+        let k_gc = b"spec_gc_key";
+        let put_with_gc_fence =
+            Write::new(WriteType::Put, TimeStamp::from(5), Some(b"v_gc".to_vec()))
+                .set_overlapped_rollback(true, Some(TimeStamp::from(100)));
+        let write_key = Key::from_raw(k_gc).append_ts(TimeStamp::from(10));
+        engine
+            .put_cf(
+                Default::default(),
+                engine_traits::CF_WRITE,
+                write_key,
+                put_with_gc_fence.as_ref().to_bytes(),
+            )
+            .unwrap();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let cm = ConcurrencyManager::new_for_test(TimeStamp::from(20));
+        let mut txn = MvccTxn::new(TimeStamp::from(20), cm);
+        let mut reader = SnapshotReader::new(TimeStamp::from(20), snapshot, true);
+        let props = optimistic_txn_props(k_gc, TimeStamp::from(20));
+        let err = prewrite_with_expected_commit_ts(
+            &mut txn,
+            &mut reader,
+            &props,
+            Mutation::make_put(Key::from_raw(k_gc), b"v_new".to_vec()),
+            &None,
+            SkipPessimisticCheck,
+            None,
+            Some(TimeStamp::from(10)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error(box ErrorInner::WriteConflict { .. })));
     }
 }

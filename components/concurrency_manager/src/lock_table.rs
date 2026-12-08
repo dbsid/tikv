@@ -2,7 +2,10 @@
 
 use std::{
     ops::Bound,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crossbeam_skiplist::SkipMap;
@@ -11,15 +14,28 @@ use txn_types::{Key, Lock};
 use super::key_handle::{KeyHandle, KeyHandleGuard};
 
 #[derive(Clone)]
-pub struct LockTable(pub Arc<SkipMap<Key, Weak<KeyHandle>>>);
+pub struct LockTable(pub Arc<SkipMap<Key, Weak<KeyHandle>>>, Arc<AtomicUsize>);
 
 impl Default for LockTable {
     fn default() -> Self {
-        LockTable(Arc::new(SkipMap::new()))
+        LockTable(Arc::new(SkipMap::new()), Arc::new(AtomicUsize::new(0)))
     }
 }
 
 impl LockTable {
+    #[inline]
+    pub fn has_one_pc_locks(&self) -> bool {
+        self.1.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    pub(crate) fn adjust_one_pc_locks(&self, added: bool) {
+        if added {
+            self.1.fetch_add(1, Ordering::Release);
+        } else {
+            self.1.fetch_sub(1, Ordering::Release);
+        }
+    }
     pub async fn lock_key(&self, key: &Key) -> KeyHandleGuard {
         loop {
             // Create a KeyHandle first, but do not bind it to the lock table first.
