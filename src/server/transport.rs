@@ -34,6 +34,10 @@ where
     pub fn new(raft_client: RaftClient<S, T>) -> Self {
         ServerTransport { raft_client }
     }
+
+    pub fn stop(&mut self) {
+        self.raft_client.stop();
+    }
 }
 
 impl<T, S> Transport for ServerTransport<T, S>

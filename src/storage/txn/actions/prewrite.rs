@@ -820,13 +820,16 @@ impl<'a> PrewriteMutation<'a> {
             }
         }
 
-        if let Some(secondary_keys) = self.secondary_keys {
+        if try_one_pc {
+            // Check `try_one_pc` before `secondary_keys` (matching
+            // `commands::Prewrite`'s `CommitKind::OnePc` precedence): clients
+            // routinely set both `use_async_commit` and `try_one_pc`, and
+            // `lock.use_one_pc` must be true so `with_lock_one_pc` publishes
+            // `one_pc_lock_count` and prevents RC reads from skipping the lock.
+            lock.use_one_pc = true;
+        } else if let Some(secondary_keys) = self.secondary_keys {
             lock.use_async_commit = true;
             lock.secondaries = secondary_keys.to_owned();
-        } else if try_one_pc {
-            // Set `use_one_pc` to true to prevent the in-memory lock from being skipped
-            // when reading with max-ts.
-            lock.use_one_pc = true;
         }
 
         let final_min_commit_ts = if lock.use_async_commit || try_one_pc {
@@ -1062,7 +1065,7 @@ fn async_commit_timestamps(
     // is operating on this key.
     let key_guard = ::futures_executor::block_on(txn.concurrency_manager.lock_key(key));
 
-    let final_min_commit_ts = key_guard.with_lock(|l| {
+    let final_min_commit_ts = key_guard.with_lock_one_pc(lock.use_one_pc, |l| {
         let max_ts = txn.concurrency_manager.max_ts();
         fail_point!("before-set-lock-in-memory");
         let min_commit_ts = cmp::max(cmp::max(max_ts, start_ts), for_update_ts).next();
@@ -3408,5 +3411,51 @@ pub mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error(box ErrorInner::WriteConflict { .. })));
+    }
+
+    #[test]
+    fn test_one_pc_takes_precedence_over_secondary_keys_for_rc_locks() {
+        // R-03: when a client sets BOTH `secondary_keys = Some(...)` (async commit)
+        // and `try_one_pc = true` (as client-go does on 1PC transactions), `try_one_pc`
+        // takes precedence and MUST still set `lock.use_one_pc = true` and increment
+        // `cm.has_one_pc_locks()` so RC reads cannot bypass the lock.
+        let mut engine = crate::storage::kv::TestEngineBuilder::new().build().unwrap();
+        let cm = ConcurrencyManager::new_for_test(10.into());
+        assert!(!cm.has_one_pc_locks());
+
+        let k1 = b"k1_both";
+        let k2 = b"k2_both";
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut txn = MvccTxn::new(20.into(), cm.clone());
+        let mut reader = SnapshotReader::new(20.into(), snapshot, false);
+        prewrite(
+            &mut txn,
+            &mut reader,
+            &optimistic_async_props(k1, 20.into(), 60.into(), 2, true),
+            Mutation::make_put(Key::from_raw(k1), b"v1_both".to_vec()),
+            &Some(vec![k2.to_vec()]),
+            SkipPessimisticCheck,
+            None,
+        )
+        .unwrap();
+        assert_eq!(txn.guards.len(), 1);
+        assert!(cm.has_one_pc_locks());
+        txn.guards[0].with_lock(|l| {
+            let lock = l.as_ref().unwrap();
+            assert!(lock.use_one_pc);
+            assert!(!lock.use_async_commit);
+        });
+        let k1_key = Key::from_raw(k1);
+        let rc_res = cm.read_key_check(&k1_key, |l| {
+            txn_types::check_ts_conflict_rc_one_pc(
+                l,
+                &k1_key,
+                TimeStamp::max(),
+                &Default::default(),
+            )
+        });
+        assert!(rc_res.is_err());
+        drop(txn);
+        assert!(!cm.has_one_pc_locks());
     }
 }

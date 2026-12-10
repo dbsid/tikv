@@ -2170,7 +2170,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             req.primary.to_vec(),
             req.start_version.into(),
             req.lock_ttl,
-            req.skip_constraint_check,
+            // Optimistic prewrite must never skip constraint checks (parity
+            // with `From<PrewriteRequest>` in `commands/mod.rs`).
+            false,
             req.txn_size,
             req.min_commit_ts.into(),
             req.max_commit_ts.into(),
@@ -2242,6 +2244,38 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                                 processed_versions_size: stats.processed_size as u64,
                             }));
                         }
+                        Some(
+                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::WriteError(
+                                msg,
+                            ),
+                        ) => {
+                            let elapsed = begin.saturating_elapsed();
+                            on_done(Some(crate::server::local::FastPrewriteResponse {
+                                outcome: crate::server::local::FastPrewriteOutcome::WriteError(msg),
+                                total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
+                                process_wall_time_ns: 0,
+                                wait_wall_time_ns: 0,
+                                get_snapshot_nanos: 0,
+                                total_versions: 0,
+                                processed_versions: 0,
+                                processed_versions_size: 0,
+                            }));
+                        }
+                        Some(
+                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Fallback,
+                        ) => {
+                            let elapsed = begin.saturating_elapsed();
+                            on_done(Some(crate::server::local::FastPrewriteResponse {
+                                outcome: crate::server::local::FastPrewriteOutcome::Fallback,
+                                total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
+                                process_wall_time_ns: 0,
+                                wait_wall_time_ns: 0,
+                                get_snapshot_nanos: 0,
+                                total_versions: 0,
+                                processed_versions: 0,
+                                processed_versions_size: 0,
+                            }));
+                        }
                         _ => on_done(None),
                     }
                 });
@@ -2296,6 +2330,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                                 processed_versions_size: stats.processed_size as u64,
                             },
                         ))
+                    }
+                    crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::WriteError(msg) => {
+                        crate::server::local::FastPrewriteSubmit::Immediate(Err(Error::Other(
+                            box_err!("{}", msg),
+                        )))
+                    }
+                    crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Fallback => {
+                        crate::server::local::FastPrewriteSubmit::Fallback
                     }
                     crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Committed {
                         ..
@@ -2364,7 +2406,13 @@ fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Co
     }
     ctx.set_priority(CommandPri::from_i32(c.priority)?);
     ctx.set_isolation_level(IsolationLevel::from_i32(c.isolation_level)?);
-    ctx.set_api_version(ApiVersion::from_i32(c.api_version)?);
+    let api_version = ApiVersion::from_i32(c.api_version)?;
+    // `FastContext` does not carry `keyspace_id`; fall back to the full
+    // protobuf path for API V2/V3 multi-tenant keyspace requests.
+    if api_version != ApiVersion::V1 {
+        return None;
+    }
+    ctx.set_api_version(api_version);
     if c.request_origin != 0 {
         ctx.set_request_origin(RequestOrigin::from_i32(c.request_origin)?);
     }
@@ -2832,12 +2880,14 @@ async fn future_handle_empty(
     // notify can be called immediately, so the future is polled recursively and
     // lead to deadlock.
     if req.get_delay_time() >= 10 {
-        let _ = tikv_util::timer::GLOBAL_TIMER_HANDLE
-            .delay(
-                std::time::Instant::now() + std::time::Duration::from_millis(req.get_delay_time()),
-            )
-            .compat()
-            .await;
+        if let Some(deadline) = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(req.get_delay_time()))
+        {
+            let _ = tikv_util::timer::GLOBAL_TIMER_HANDLE
+                .delay(deadline)
+                .compat()
+                .await;
+        }
     }
     Ok(res)
 }

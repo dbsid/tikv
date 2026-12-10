@@ -14,12 +14,11 @@
 //! server starts, so a normal `tikv-server` is not affected.
 
 use std::{
-    cell::RefCell,
     sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::future::BoxFuture;
@@ -282,6 +281,13 @@ pub enum FastPrewriteOutcome {
         key: Vec<u8>,
         primary: Vec<u8>,
     },
+    /// Post-proposal Raft/engine failure. Must be surfaced as an error (never
+    /// pre-proposal `Fallback` / `WOULD_BLOCK`) so 1PC atomicity is preserved.
+    WriteError(String),
+    /// Guaranteed-uncommitted pre-apply Raft/region rejection (e.g.,
+    /// `EpochNotMatch`, `NotLeader`, `ServerIsBusy`). Safe to fall back via
+    /// `TIKV_EMBED_WOULD_BLOCK` to standard `client-go` retry/backoff.
+    Fallback,
 }
 
 /// Flat optimistic 1PC `Prewrite` response from zero-protobuf synchronous
@@ -313,9 +319,11 @@ pub enum FastPrewriteSubmit {
 
 /// A KV service that can execute batch commands in process.
 ///
-/// Implementations are `Send` but not necessarily `Sync`; every calling thread
-/// works on its own clone obtained through [`LocalKvService::clone_box`].
-pub trait LocalKvService: Send {
+/// Only `Send + 'static` (not `Sync`) is required because `LocalService` holds
+/// `!Sync` state (e.g. `LocalReader` / `Cell`). Instances are checked out
+/// exclusively from a sharded pool per dispatch and cleared immediately on
+/// [`unregister`] so long-lived Go M threads never pin TiKV engine references.
+pub trait LocalKvService: Send + 'static {
     /// Executes one batch command request and resolves to its response.
     fn call(
         &self,
@@ -397,27 +405,135 @@ pub trait LocalKvService: Send {
     }
 }
 
+const POOL_SHARDS: usize = 64;
+const MAX_PER_SHARD: usize = 16;
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5_000;
+
+struct Registered {
+    proto: Mutex<Option<Box<dyn LocalKvService>>>,
+    shards: Vec<Mutex<Vec<Box<dyn LocalKvService>>>>,
+    stopped: AtomicBool,
+    active: AtomicUsize,
+}
+
+impl Registered {
+    fn new(service: Box<dyn LocalKvService>) -> Self {
+        let mut shards = Vec::with_capacity(POOL_SHARDS);
+        for _ in 0..POOL_SHARDS {
+            shards.push(Mutex::new(Vec::new()));
+        }
+        Self {
+            proto: Mutex::new(Some(service)),
+            shards,
+            stopped: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn checkout(&self, shard: usize) -> Option<Box<dyn LocalKvService>> {
+        if let Some(svc) = self.shards[shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Some(svc);
+        }
+        self.proto
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.clone_box())
+    }
+
+    fn checkin(&self, shard: usize, svc: Box<dyn LocalKvService>) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let mut bucket = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stopped.load(Ordering::Acquire) && bucket.len() < MAX_PER_SHARD {
+            bucket.push(svc);
+        }
+    }
+
+    fn clear_pool(&self) {
+        *self.proto.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+struct ActiveGuard<'a> {
+    reg: &'a Registered,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.reg.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct LeaseGuard<'a> {
+    reg: &'a Registered,
+    shard: usize,
+    svc: Option<Box<dyn LocalKvService>>,
+}
+
+impl Drop for LeaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(svc) = self.svc.take() {
+            // Do not return a panic-interrupted `LocalKvService` instance back
+            // into `reg.shards` (`C-07`); drop it instead.
+            if !std::thread::panicking() {
+                self.reg.checkin(self.shard, svc);
+            }
+        }
+    }
+}
+
 static EMBEDDED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STORE_ID: AtomicU64 = AtomicU64::new(0);
-/// Bumped on every register/unregister so thread-local clones are refreshed.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-static SERVICE: Mutex<Option<Box<dyn LocalKvService>>> = Mutex::new(None);
+static DRAIN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_DRAIN_TIMEOUT_MS);
+static SERVICE: RwLock<Option<Arc<Registered>>> = RwLock::new(None);
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static CACHED: RefCell<Option<(u64, Box<dyn LocalKvService>)>> = const { RefCell::new(None) };
+    static THREAD_SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (POOL_SHARDS - 1);
 }
 
 /// Marks the process as an embedded deployment. Must be called before the
 /// server is created. In embedded mode TiKV does not install its own signal
 /// handlers; the host process owns shutdown.
 pub fn enable_embedded() {
-    EMBEDDED.store(true, Ordering::SeqCst);
+    DRAIN_TIMEOUT_MS.store(DEFAULT_DRAIN_TIMEOUT_MS, Ordering::Release);
+    STOP_REQUESTED.store(false, Ordering::Release);
+    EMBEDDED.store(true, Ordering::Release);
+}
+
+/// Configures the maximum duration [`unregister`] waits for active synchronous
+/// local KV callers to finish before clearing the service pool and allowing
+/// engine teardown to proceed.
+pub fn set_drain_timeout(timeout: Duration) {
+    let ms = (timeout.as_millis().min(u64::MAX as u128) as u64).max(1);
+    DRAIN_TIMEOUT_MS.store(ms, Ordering::Release);
 }
 
 /// Returns whether TiKV runs embedded in another process.
 pub fn is_embedded() -> bool {
-    EMBEDDED.load(Ordering::Relaxed)
+    EMBEDDED.load(Ordering::Acquire)
+}
+
+/// Marks shutdown in progress so late startup calls cannot re-enable local
+/// serving after `stop()` has been requested.
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::Release);
+    READY.store(false, Ordering::Release);
+}
+
+pub fn is_stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::Acquire)
 }
 
 /// Registers the KV service of this process. No-op unless embedded.
@@ -425,20 +541,31 @@ pub fn register(store_id: u64, service: Box<dyn LocalKvService>) {
     if !is_embedded() {
         return;
     }
-    *SERVICE.lock().unwrap() = Some(service);
-    STORE_ID.store(store_id, Ordering::SeqCst);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let reg = Arc::new(Registered::new(service));
+    let old = SERVICE
+        .write()
+        .ok()
+        .and_then(|mut guard| guard.replace(reg));
+    STORE_ID.store(store_id, Ordering::Release);
+    if let Some(old) = old {
+        drain_and_clear(old);
+    }
 }
 
 /// Marks the local service as able to serve requests. Called once the gRPC
 /// server is running, so the store is registered in PD and reachable by peers.
 pub fn set_ready(ready: bool) {
-    READY.store(ready, Ordering::SeqCst);
+    if ready && STOP_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+    READY.store(ready, Ordering::Release);
 }
 
 /// Returns whether a registered service is ready to serve requests.
 pub fn is_ready() -> bool {
-    READY.load(Ordering::Acquire) && STORE_ID.load(Ordering::Acquire) != 0
+    READY.load(Ordering::Acquire)
+        && STORE_ID.load(Ordering::Acquire) != 0
+        && !STOP_REQUESTED.load(Ordering::Acquire)
 }
 
 /// Returns the store ID of the registered service, or 0.
@@ -518,36 +645,99 @@ fn with_service<T>(f: impl FnOnce(&dyn LocalKvService) -> T) -> Option<T> {
 }
 
 fn with_service_mut<T>(f: impl FnOnce(&mut dyn LocalKvService) -> T) -> Option<T> {
-    if !READY.load(Ordering::Acquire) {
+    if !is_ready() {
         return None;
     }
-    let generation = GENERATION.load(Ordering::Acquire);
-    CACHED.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        let stale = !matches!(&*cached, Some((g, _)) if *g == generation);
-        if stale {
-            let service = SERVICE.lock().unwrap().as_ref().map(|s| s.clone_box());
-            *cached = service.map(|s| (generation, s));
-        }
-        cached.as_mut().map(|(_, s)| f(s.as_mut()))
-    })
+    let reg = SERVICE.read().ok()?.as_ref()?.clone();
+    if reg.stopped.load(Ordering::Acquire) {
+        return None;
+    }
+    // SeqCst pairs with `drain_and_clear`'s `stopped.store(SeqCst)` +
+    // `active.load(SeqCst)` to form a Dekker barrier on weak architectures
+    // (ARM64) so `drain_and_clear` cannot observe `active == 0` while we
+    // observe `stopped == false`.
+    reg.active.fetch_add(1, Ordering::SeqCst);
+    let _active = ActiveGuard { reg: &reg };
+    if reg.stopped.load(Ordering::SeqCst) || !is_ready() {
+        return None;
+    }
+    let shard = THREAD_SHARD.try_with(|s| *s).unwrap_or(0);
+    let svc = reg.checkout(shard)?;
+    let mut lease = LeaseGuard {
+        reg: &reg,
+        shard,
+        svc: Some(svc),
+    };
+    Some(f(lease.svc.as_deref_mut().unwrap()))
 }
 
-/// Drops the registered service. Called on shutdown.
+fn drain_and_clear(reg: Arc<Registered>) {
+    reg.stopped.store(true, Ordering::SeqCst);
+    let timeout_ms = DRAIN_TIMEOUT_MS.load(Ordering::Acquire);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+    let mut spins = 0u32;
+    while reg.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let remaining = reg.active.load(Ordering::SeqCst);
+    if remaining > 0 {
+        tikv_util::warn!(
+            "local kv service drain timed out with active sync callers";
+            "remaining" => remaining
+        );
+    }
+    reg.clear_pool();
+}
+
+/// Drops the registered service and all pooled clones immediately, waiting
+/// briefly for active synchronous dispatches to leave before the caller tears
+/// down storage pools.
 pub fn unregister() {
     set_ready(false);
-    *SERVICE.lock().unwrap() = None;
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let old = SERVICE.write().ok().and_then(|mut guard| guard.take());
+    STORE_ID.store(0, Ordering::Release);
+    if let Some(reg) = old {
+        drain_and_clear(reg);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Barrier, atomic::AtomicUsize};
+
     use futures::FutureExt;
 
     use super::*;
 
-    #[derive(Clone)]
-    struct Echo;
+    struct Echo {
+        live: Arc<AtomicUsize>,
+    }
+
+    impl Echo {
+        fn new(live: Arc<AtomicUsize>) -> Self {
+            live.fetch_add(1, Ordering::SeqCst);
+            Self { live }
+        }
+    }
+
+    impl Clone for Echo {
+        fn clone(&self) -> Self {
+            Self::new(self.live.clone())
+        }
+    }
+
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     impl LocalKvService for Echo {
         fn call(
@@ -557,6 +747,12 @@ mod tests {
             async { Ok(BatchCommandsResponseResponse::default()) }.boxed()
         }
 
+        fn health_feedback(&self) -> Option<(HealthFeedback, Duration)> {
+            let mut fb = HealthFeedback::default();
+            fb.set_store_id(7);
+            Some((fb, Duration::from_secs(1)))
+        }
+
         fn clone_box(&self) -> Box<dyn LocalKvService> {
             Box::new(self.clone())
         }
@@ -564,26 +760,69 @@ mod tests {
 
     #[test]
     fn test_registry_lifecycle() {
+        let live1 = Arc::new(AtomicUsize::new(0));
         // Not embedded: registration is ignored.
-        register(1, Box::new(Echo));
+        register(1, Box::new(Echo::new(live1.clone())));
+        assert_eq!(live1.load(Ordering::SeqCst), 0);
         set_ready(true);
         assert!(call(Default::default()).is_none());
 
         enable_embedded();
         set_ready(false);
-        register(7, Box::new(Echo));
+        let live2 = Arc::new(AtomicUsize::new(0));
+        register(7, Box::new(Echo::new(live2.clone())));
         assert_eq!(store_id(), 7);
         assert!(call(Default::default()).is_none(), "not ready yet");
         set_ready(true);
         let resp = futures::executor::block_on(call(Default::default()).unwrap()).unwrap();
         assert!(resp.cmd.is_none());
-        // Another thread gets its own clone.
-        std::thread::spawn(|| assert!(call(Default::default()).is_some()))
-            .join()
-            .unwrap();
+        let (fb, interval) = health_feedback().unwrap();
+        assert_eq!(fb.get_store_id(), 7);
+        assert_eq!(interval, Duration::from_secs(1));
+
+        // C-07: A panicking `with_service_mut` call must drop the leased
+        // `LocalKvService` clone rather than returning it to `reg.shards`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_service_mut(|_svc| {
+                panic!("simulated sync service panic");
+            });
+        }));
+        assert_eq!(
+            live2.load(Ordering::SeqCst),
+            1,
+            "panicked LeaseGuard must drop its service clone instead of pooling it"
+        );
+
+        // Keep a worker thread alive across unregister() to prove no TLS leaks.
+        set_drain_timeout(Duration::from_millis(250));
+        let called = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let c = called.clone();
+        let r = release.clone();
+        let handle = std::thread::spawn(move || {
+            assert!(call(Default::default()).is_some());
+            c.wait();
+            r.wait();
+        });
+        called.wait();
 
         unregister();
+        assert_eq!(store_id(), 0);
         assert!(call(Default::default()).is_none());
+        assert!(health_feedback().is_none());
+        assert_eq!(
+            live2.load(Ordering::SeqCst),
+            0,
+            "all LocalKvService clones must drop immediately on unregister even while caller threads remain alive"
+        );
+        release.wait();
+        handle.join().unwrap();
+
+        // request_stop prevents set_ready(true) from re-enabling serving.
+        request_stop();
+        set_ready(true);
+        assert!(!is_ready());
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
         EMBEDDED.store(false, Ordering::SeqCst);
     }
 }

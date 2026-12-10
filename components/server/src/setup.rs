@@ -253,10 +253,16 @@ pub fn initial_metric(cfg: &MetricConfig) {
     warn!("metrics push is not supported any more.");
 }
 
-#[allow(dead_code)]
-pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
+/// Fallible variant of [`overwrite_config_with_cmd_args`] for embedded callers
+/// that cannot unwind or `process::exit` across `extern "C"`.
+pub fn try_overwrite_config_with_cmd_args(
+    config: &mut TikvConfig,
+    matches: &ArgMatches<'_>,
+) -> Result<(), String> {
     if let Some(level) = matches.value_of("log-level") {
-        config.log.level = logger::get_level_by_string(level).unwrap().into();
+        config.log.level = logger::get_level_by_string(level)
+            .ok_or_else(|| format!("invalid log-level: {}", level))?
+            .into();
     }
 
     if let Some(file) = matches.value_of("log-file") {
@@ -291,13 +297,16 @@ pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatc
         let mut labels = HashMap::default();
         for label in labels_vec {
             let mut parts = label.split('=');
-            let key = parts.next().unwrap().to_owned();
+            let key = parts
+                .next()
+                .ok_or_else(|| format!("invalid label: {}", label))?
+                .to_owned();
             let value = match parts.next() {
-                None => fatal!("invalid label: {}", label),
+                None => return Err(format!("invalid label: {}", label)),
                 Some(v) => v.to_owned(),
             };
             if parts.next().is_some() {
-                fatal!("invalid label: {}", label);
+                return Err(format!("invalid label: {}", label));
             }
             labels.insert(key, value);
         }
@@ -305,15 +314,21 @@ pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatc
     }
 
     if let Some(capacity_str) = matches.value_of("capacity") {
-        let capacity = capacity_str.parse().unwrap_or_else(|e| {
-            fatal!("invalid capacity: {}", e);
-        });
+        let capacity = capacity_str
+            .parse()
+            .map_err(|e| format!("invalid capacity: {}", e))?;
         config.raft_store.capacity = capacity;
     }
 
     if matches.value_of("metrics-addr").is_some() {
         warn!("metrics push is not supported any more.");
     }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
+    try_overwrite_config_with_cmd_args(config, matches).unwrap_or_else(|e| fatal!("{}", e));
 }
 
 pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {

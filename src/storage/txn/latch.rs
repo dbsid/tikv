@@ -181,11 +181,19 @@ impl Latches {
         let mut acquired_count: usize = 0;
         for &key_hash in &lock.required_hashes[lock.owned_count..] {
             let mut latch = self.lock_latch(key_hash);
-            if latch.get_first_req_by_hash(key_hash).is_some() {
-                break;
+            match latch.get_first_req_by_hash(key_hash) {
+                Some(cid) => {
+                    if cid == who {
+                        acquired_count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                None => {
+                    latch.wait_for_wake(key_hash, who);
+                    acquired_count += 1;
+                }
             }
-            latch.wait_for_wake(key_hash, who);
-            acquired_count += 1;
         }
         lock.owned_count += acquired_count;
         lock.acquired()

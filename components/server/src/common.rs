@@ -121,7 +121,9 @@ impl TikvServerCore {
 
         check_system_config(&config);
 
-        tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
+        if !tikv::server::local::is_embedded() {
+            tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
+        }
 
         info!(
             "using config";

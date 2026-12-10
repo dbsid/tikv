@@ -25,15 +25,19 @@ impl Default for LockTable {
 impl LockTable {
     #[inline]
     pub fn has_one_pc_locks(&self) -> bool {
-        self.1.load(Ordering::Acquire) > 0
+        // SeqCst pairs with `adjust_one_pc_locks` and `ConcurrencyManager::max_ts`
+        // (also SeqCst) to form a Dekker barrier so RC readers cannot observe
+        // `has_one_pc_locks() == false` after updating `max_ts` if a 1PC writer
+        // read an older `max_ts`.
+        self.1.load(Ordering::SeqCst) > 0
     }
 
     #[inline]
     pub(crate) fn adjust_one_pc_locks(&self, added: bool) {
         if added {
-            self.1.fetch_add(1, Ordering::Release);
+            self.1.fetch_add(1, Ordering::SeqCst);
         } else {
-            self.1.fetch_sub(1, Ordering::Release);
+            self.1.fetch_sub(1, Ordering::SeqCst);
         }
     }
     pub async fn lock_key(&self, key: &Key) -> KeyHandleGuard {

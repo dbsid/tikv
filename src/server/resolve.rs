@@ -193,15 +193,6 @@ pub struct PdStoreAddrResolver {
     status_addrs: Arc<Mutex<HashMap<u64, String>>>,
 }
 
-impl PdStoreAddrResolver {
-    pub fn new(sched: Scheduler<Task>) -> PdStoreAddrResolver {
-        PdStoreAddrResolver {
-            sched,
-            status_addrs: Arc::default(),
-        }
-    }
-}
-
 /// Creates a new `PdStoreAddrResolver`.
 pub fn new_resolver<T, R>(
     pd_client: Arc<T>,

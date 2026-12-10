@@ -8,7 +8,7 @@ use std::{
     result,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +19,6 @@ use futures::{
     Future, Sink,
     channel::oneshot,
     compat::Future01CompatExt,
-    ready,
     task::{Context, Poll, Waker},
 };
 use futures_timer::Delay;
@@ -129,6 +128,10 @@ pub(crate) trait FastTxFlusher: Send + Sync {
     /// batches on protobuf encoding or socket writes. Returns `true` if the
     /// per-connection sender thread should be woken directly as fallback.
     fn schedule_dispatch(&self) -> bool;
+
+    /// Initiates non-blocking shutdown of the underlying TCP socket so a
+    /// blocked sender thread wakes immediately during teardown.
+    fn shutdown_stream(&self);
 }
 
 /// A quick queue for sending raft messages.
@@ -136,6 +139,8 @@ pub(crate) struct Queue {
     buf: ArrayQueue<(RaftMessage, Instant)>,
     conn_state: AtomicU8,
     waker: Mutex<Option<Waker>>,
+    disconnect_waker: Mutex<Option<Waker>>,
+    fast_gen: AtomicU64,
     fast_active: AtomicBool,
     fast_parked: AtomicBool,
     fast_thread: Mutex<Option<std::thread::Thread>>,
@@ -144,11 +149,13 @@ pub(crate) struct Queue {
 
 impl Queue {
     /// Creates a Queue that can store at lease `cap` messages.
-    fn with_capacity(cap: usize) -> Queue {
+    pub(crate) fn with_capacity(cap: usize) -> Queue {
         Queue {
             buf: ArrayQueue::new(cap),
             conn_state: AtomicU8::new(ConnState::Established as u8),
             waker: Mutex::new(None),
+            disconnect_waker: Mutex::new(None),
+            fast_gen: AtomicU64::new(0),
             fast_active: AtomicBool::new(false),
             fast_parked: AtomicBool::new(false),
             fast_thread: Mutex::new(None),
@@ -176,29 +183,98 @@ impl Queue {
     fn set_conn_state(&self, s: ConnState) {
         let disconnected = matches!(s, ConnState::Disconnected);
         self.conn_state.store(s as u8, Ordering::SeqCst);
-        if disconnected && self.fast_active.load(Ordering::Acquire) {
+        if disconnected {
+            if let Some(flusher) = self.fast_flusher.read().unwrap().as_ref() {
+                flusher.shutdown_stream();
+            }
             if let Some(th) = self.fast_thread.lock().unwrap().as_ref() {
                 th.unpark();
+            }
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+            if let Some(w) = self.disconnect_waker.lock().unwrap().take() {
+                w.wake();
             }
         }
     }
 
-    pub(crate) fn is_disconnected(&self) -> bool {
-        self.conn_state.load(Ordering::Acquire) == ConnState::Disconnected as u8
+    /// Registers `w` to be woken when the queue transitions to `Disconnected`
+    /// (`C-05`), even when `AsyncRaftSender`'s batch buffer is full and
+    /// `fill_msg` does not call `Queue::pop`. Returns `true` if the queue is
+    /// already `Disconnected`.
+    fn register_disconnect_waker(&self, w: &Waker) -> bool {
+        let mut guard = self.disconnect_waker.lock().unwrap();
+        if self.is_disconnected() {
+            *guard = None;
+            return true;
+        }
+        match guard.as_mut() {
+            Some(existing) if existing.will_wake(w) => {}
+            _ => *guard = Some(w.clone()),
+        }
+        false
     }
 
-    pub(crate) fn attach_fast_tx(&self, th: std::thread::Thread, flusher: Arc<dyn FastTxFlusher>) {
-        *self.fast_thread.lock().unwrap() = Some(th);
-        *self.fast_flusher.write().unwrap() = Some(flusher);
+    fn clear_disconnect_waker(&self) {
+        *self.disconnect_waker.lock().unwrap() = None;
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.conn_state.load(Ordering::SeqCst) == ConnState::Disconnected as u8
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnect_for_test(&self) {
+        self.set_conn_state(ConnState::Disconnected);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_fast_active_for_test(&self) -> bool {
+        self.fast_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_waker_for_test(&self, w: Waker) {
+        *self.waker.lock().unwrap() = Some(w);
+    }
+
+    pub(crate) fn attach_fast_tx(
+        &self,
+        th: std::thread::Thread,
+        flusher: Arc<dyn FastTxFlusher>,
+    ) -> u64 {
+        let mut flusher_guard = self.fast_flusher.write().unwrap();
+        let mut thread_guard = self.fast_thread.lock().unwrap();
+        let gen = self.fast_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *flusher_guard = Some(flusher);
+        *thread_guard = Some(th);
         self.fast_parked.store(false, Ordering::Relaxed);
         self.fast_active.store(true, Ordering::Release);
+        drop(thread_guard);
+        drop(flusher_guard);
+        gen
     }
 
-    pub(crate) fn detach_fast_tx(&self) {
-        self.fast_active.store(false, Ordering::Release);
+    pub(crate) fn detach_fast_tx(&self, gen: u64) {
+        let mut flusher_guard = self.fast_flusher.write().unwrap();
+        let mut thread_guard = self.fast_thread.lock().unwrap();
+        if self.fast_gen.load(Ordering::Acquire) != gen {
+            return;
+        }
+        self.fast_active.store(false, Ordering::SeqCst);
         self.fast_parked.store(false, Ordering::Release);
-        *self.fast_flusher.write().unwrap() = None;
-        *self.fast_thread.lock().unwrap() = None;
+        *flusher_guard = None;
+        *thread_guard = None;
+        drop(thread_guard);
+        drop(flusher_guard);
+        // Ensure a gRPC fallback consumer that parked its waker concurrently
+        // is woken if messages remain buffered.
+        if !self.buf.is_empty() {
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
     }
 
     #[inline]
@@ -235,7 +311,7 @@ impl Queue {
     }
 
     /// Wakes up consumer to retrive message.
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         if !self.buf.is_empty() {
             if self.fast_active.load(Ordering::Acquire) {
                 let need_wake = match self.fast_flusher.try_read() {
@@ -648,11 +724,34 @@ where
     fn poll(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
         let s = &mut *self;
         loop {
+            if s.queue.is_disconnected() {
+                s.queue.clear_disconnect_waker();
+                s.sender.cancel();
+                return Poll::Ready(Ok(()));
+            }
             s.fill_msg(ctx);
+            if s.queue.is_disconnected() {
+                s.queue.clear_disconnect_waker();
+                s.sender.cancel();
+                return Poll::Ready(Ok(()));
+            }
             if !s.buffer.empty() {
                 // Then it's the first time visit this block since last flush.
                 if s.flush_timeout.is_none() {
-                    ready!(Pin::new(&mut s.sender).poll_ready(ctx))?;
+                    match Pin::new(&mut s.sender).poll_ready(ctx) {
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(e)) => {
+                            s.queue.clear_disconnect_waker();
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Pending => {
+                            if s.queue.register_disconnect_waker(ctx.waker()) {
+                                s.sender.cancel();
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
                 }
                 // Only set up a timer if buffer is not full.
                 if !s.buffer.full() {
@@ -666,6 +765,10 @@ where
                     // It will be woken up again when the timer fires or new messages are enqueued.
                     if let Some(timeout) = &mut s.flush_timeout {
                         if Pin::new(timeout).poll(ctx).is_pending() {
+                            if s.queue.register_disconnect_waker(ctx.waker()) {
+                                s.sender.cancel();
+                                return Poll::Ready(Ok(()));
+                            }
                             return Poll::Pending;
                         } else {
                             RAFT_MESSAGE_FLUSH_COUNTER.delay.inc_by(1);
@@ -682,12 +785,20 @@ where
                 // So either enough messages are batched up or don't need to wait or wait
                 // timeouts.
                 s.flush_timeout.take();
-                ready!(Poll::Ready(s.buffer.flush(&mut s.sender)))?;
+                if let Err(e) = s.buffer.flush(&mut s.sender) {
+                    s.queue.clear_disconnect_waker();
+                    return Poll::Ready(Err(e));
+                }
                 continue;
             }
 
             if let Poll::Ready(Err(e)) = Pin::new(&mut s.sender).poll_flush(ctx) {
+                s.queue.clear_disconnect_waker();
                 return Poll::Ready(Err(e));
+            }
+            if s.queue.register_disconnect_waker(ctx.waker()) {
+                s.sender.cancel();
+                return Poll::Ready(Ok(()));
             }
             return Poll::Pending;
         }
@@ -966,11 +1077,17 @@ async fn start<S, R>(
     let mut begin = None;
     let mut try_count = 0;
     loop {
+        if back_end.queue.is_disconnected() {
+            return;
+        }
         if begin.is_none() {
             begin = Some(Instant::now());
         }
         try_count += 1;
         maybe_backoff(backoff_duration, &mut last_wake_time).await;
+        if back_end.queue.is_disconnected() {
+            return;
+        }
         let f = back_end.resolve();
         let addr = match f.await {
             Ok(addr) => {
@@ -1023,6 +1140,9 @@ async fn start<S, R>(
                 continue;
             }
         };
+        if back_end.queue.is_disconnected() {
+            return;
+        }
 
         // reuse channel if the address is the same.
         if addr_channel
@@ -1072,6 +1192,9 @@ async fn start<S, R>(
                 }
             }
         }
+        if back_end.queue.is_disconnected() {
+            return;
+        }
 
         let sec_cfg = back_end.builder.security_mgr.get_config();
         let is_plaintext = sec_cfg.ca_path.is_empty()
@@ -1104,6 +1227,9 @@ async fn start<S, R>(
                     back_end.builder.snap_scheduler.clone(),
                 );
                 let out = f.await;
+                if back_end.queue.is_disconnected() {
+                    return;
+                }
                 if matches!(out, Ok(RaftCallRes::Fallback) | Err(_)) {
                     crate::server::fast_raft::record_fallback_cache(
                         back_end.store_id,
@@ -1118,10 +1244,16 @@ async fn start<S, R>(
             None
         };
 
+        if back_end.queue.is_disconnected() {
+            return;
+        }
         if res.is_none() || matches!(res, Some(Ok(RaftCallRes::Fallback) | Err(_))) {
             let client = TikvClient::new(channel);
             let f = back_end.batch_call(&client, addr.clone());
             let mut grpc_res = f.await; // block here until the stream call is closed or aborted.
+            if back_end.queue.is_disconnected() {
+                return;
+            }
             if grpc_res == Ok(RaftCallRes::Fallback) {
                 // If the call is setup successfully, it will never finish. Returning
                 // `UnImplemented` means the batch_call is not supported, we are probably
@@ -1129,6 +1261,9 @@ async fn start<S, R>(
                 // legacy API.
                 let f = back_end.call(&client, addr.clone());
                 grpc_res = f.await;
+                if back_end.queue.is_disconnected() {
+                    return;
+                }
             }
             res = Some(grpc_res);
         }
@@ -1200,17 +1335,22 @@ struct ConnectionPool {
     // time. Unlike `tombstone_stores`, entries are removed after resolution.
     not_found_stores: HashMap<u64, Instant>,
     store_allowlist: Vec<u64>,
+    stopped: bool,
 }
 
 impl Drop for ConnectionPool {
     fn drop(&mut self) {
-        for conn_info in self.connections.values() {
-            conn_info.queue.set_conn_state(ConnState::Disconnected);
-        }
+        self.stop();
     }
 }
 
 impl ConnectionPool {
+    fn stop(&mut self) {
+        self.stopped = true;
+        for (_, conn_info) in self.connections.drain() {
+            conn_info.queue.set_conn_state(ConnState::Disconnected);
+        }
+    }
     /// Returns whether this not-found attempt should emit a warning and records
     /// `now` when it does. The caller still retries and updates metrics either
     /// way.
@@ -1283,6 +1423,18 @@ pub struct RaftClient<S, R> {
     health_checker: HealthChecker,
 }
 
+impl<S, R> RaftClient<S, R> {
+    /// Disconnects all active Raft transport streams (both fast_raft TCP
+    /// senders and gRPC streams) and prevents new connections from being
+    /// spawned so shutdown releases OS threads, sockets, and `ConnectionPool`.
+    pub fn stop(&mut self) {
+        self.pool.lock().unwrap().stop();
+        self.cache.clear();
+        self.need_flush.clear();
+        self.full_stores.clear();
+    }
+}
+
 impl<S, R> RaftClient<S, R>
 where
     S: StoreAddrResolver + Send + 'static,
@@ -1347,7 +1499,7 @@ where
     fn load_stream(&mut self, store_id: u64, conn_id: usize) -> bool {
         let (s, pool_len) = {
             let mut pool = self.pool.lock().unwrap();
-            if pool.tombstone_stores.contains(&store_id) {
+            if pool.stopped || pool.tombstone_stores.contains(&store_id) {
                 let pool_len = pool.connections.len();
                 drop(pool);
                 self.cache.resize(pool_len);
@@ -2102,5 +2254,36 @@ mod tests {
             let handles = health_checker.task_handles.lock().unwrap();
             assert!(!handles.contains_key(&store_id));
         }
+    }
+
+    #[test]
+    fn test_queue_disconnect_waker_fires_without_queue_pop() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountWake(AtomicUsize);
+        impl std::task::Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let queue = Queue::with_capacity(4);
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+
+        // `notify()` must NOT consume `disconnect_waker` when new messages are
+        // pushed while `AsyncRaftSender` is blocked on gRPC `poll_ready` with a
+        // full buffer (`C-05`).
+        assert!(!queue.register_disconnect_waker(&waker));
+        queue.push((RaftMessage::default(), Instant::now())).unwrap();
+        queue.notify();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        // Disconnecting must wake `disconnect_waker` immediately.
+        queue.disconnect_for_test();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        // Subsequent registration after disconnect returns `true` immediately.
+        assert!(queue.register_disconnect_waker(&waker));
     }
 }

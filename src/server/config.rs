@@ -455,6 +455,7 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            ("raft-msg-max-batch-size", self.raft_msg_max_batch_size),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {

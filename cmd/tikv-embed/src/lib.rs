@@ -23,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -52,6 +52,108 @@ const STATE_RUNNING: u8 = 1;
 const STATE_EXITED: u8 = 2;
 
 static STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
+static CALLBACKS_DISABLED: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT_ASYNC: AtomicUsize = AtomicUsize::new(0);
+
+const CALLBACK_GATE_SHARDS: usize = 64;
+const MAX_SYNC_WAIT_US: u64 = 60 * 60 * 1_000_000;
+
+#[repr(align(128))]
+struct AlignedCounter(AtomicUsize);
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_CALLBACK_COUNTER: AlignedCounter = AlignedCounter(AtomicUsize::new(0));
+
+static CALLBACK_ACTIVE: [AlignedCounter; CALLBACK_GATE_SHARDS] =
+    [ZERO_CALLBACK_COUNTER; CALLBACK_GATE_SHARDS];
+static SYNC_ACTIVE: [AlignedCounter; CALLBACK_GATE_SHARDS] =
+    [ZERO_CALLBACK_COUNTER; CALLBACK_GATE_SHARDS];
+static NEXT_CALLBACK_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CALLBACK_SHARD: usize =
+        NEXT_CALLBACK_SHARD.fetch_add(1, Ordering::Relaxed) & (CALLBACK_GATE_SHARDS - 1);
+}
+
+struct SyncActiveGuard(usize);
+
+impl SyncActiveGuard {
+    #[inline]
+    fn enter() -> Self {
+        let shard = CALLBACK_SHARD.try_with(|s| *s).unwrap_or(0);
+        SYNC_ACTIVE[shard].0.fetch_add(1, Ordering::SeqCst);
+        Self(shard)
+    }
+}
+
+impl Drop for SyncActiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SYNC_ACTIVE[self.0].0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn has_in_flight_sync() -> bool {
+    SYNC_ACTIVE.iter().any(|s| s.0.load(Ordering::SeqCst) > 0)
+}
+
+struct CallbackActiveGuard(usize);
+
+impl Drop for CallbackActiveGuard {
+    fn drop(&mut self) {
+        CALLBACK_ACTIVE[self.0].0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn enter_callback_gate() -> Option<CallbackActiveGuard> {
+    let shard = CALLBACK_SHARD.try_with(|s| *s).unwrap_or(0);
+    // SeqCst Dekker barrier with `disable_and_drain_callbacks`: increment
+    // shard counter before loading `CALLBACKS_DISABLED`.
+    CALLBACK_ACTIVE[shard].0.fetch_add(1, Ordering::SeqCst);
+    let guard = CallbackActiveGuard(shard);
+    if CALLBACKS_DISABLED.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(guard)
+}
+
+fn disable_and_drain_callbacks(deadline: Option<Instant>) -> bool {
+    CALLBACKS_DISABLED.store(true, Ordering::SeqCst);
+    let mut spins = 0u32;
+    while CALLBACK_ACTIVE
+        .iter()
+        .any(|s| s.0.load(Ordering::SeqCst) > 0)
+    {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    true
+}
+
+struct AsyncGuard;
+
+impl Drop for AsyncGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_ASYNC.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ExitGuard;
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        STATE.store(STATE_EXITED, Ordering::SeqCst);
+    }
+}
 
 struct Runtime {
     service_event_tx: tikv_mpsc::Sender<ServiceEvent>,
@@ -145,7 +247,7 @@ fn load_config(matches: &ArgMatches<'_>) -> Result<TikvConfig, String> {
             .map_err(|e| format!("invalid TiKV configuration file: {e}"))?,
         None => TikvConfig::default(),
     };
-    server::setup::overwrite_config_with_cmd_args(&mut config, matches);
+    server::setup::try_overwrite_config_with_cmd_args(&mut config, matches)?;
     config.logger_compatible_adjust();
     // Embedded TiKV serves high-concurrency synchronous in-thread reads across
     // all Go worker threads; 512 shards (32 MiB/shard at 16 GiB) eliminates
@@ -171,6 +273,45 @@ fn load_config(matches: &ArgMatches<'_>) -> Result<TikvConfig, String> {
 /// `argv` must point to `argc` valid NUL-terminated strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tikv_embed_start(argv: *const *const c_char, argc: i32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        tikv_embed_start_inner(argv, argc)
+    }))
+    .unwrap_or(TIKV_EMBED_ERROR)
+}
+
+unsafe fn tikv_embed_start_inner(argv: *const *const c_char, argc: i32) -> i32 {
+    if argc < 0 || (argc > 0 && argv.is_null()) {
+        return TIKV_EMBED_BAD_REQUEST;
+    }
+    let mut args: Vec<OsString> = vec!["tikv-embed".into()];
+    for i in 0..argc as usize {
+        // SAFETY: guaranteed by the caller.
+        let ptr = unsafe { *argv.add(i) };
+        if ptr.is_null() {
+            return TIKV_EMBED_BAD_REQUEST;
+        }
+        let arg = unsafe { CStr::from_ptr(ptr) };
+        args.push(arg.to_string_lossy().into_owned().into());
+    }
+    let matches = match app().get_matches_from_safe(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("tikv-embed: {e}");
+            return TIKV_EMBED_BAD_REQUEST;
+        }
+    };
+    let config = match load_config(&matches) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("tikv-embed: {e}");
+            return TIKV_EMBED_BAD_REQUEST;
+        }
+    };
+
+    let mut rt_guard = match RUNTIME.lock() {
+        Ok(g) => g,
+        Err(_) => return TIKV_EMBED_ERROR,
+    };
     if STATE
         .compare_exchange(
             STATE_IDLE,
@@ -182,49 +323,30 @@ pub unsafe extern "C" fn tikv_embed_start(argv: *const *const c_char, argc: i32)
     {
         return TIKV_EMBED_ALREADY_STARTED;
     }
-    let mut args: Vec<OsString> = vec!["tikv-embed".into()];
-    for i in 0..argc.max(0) as usize {
-        // SAFETY: guaranteed by the caller.
-        let arg = unsafe { CStr::from_ptr(*argv.add(i)) };
-        args.push(arg.to_string_lossy().into_owned().into());
-    }
-    let matches = match app().get_matches_from_safe(args) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("tikv-embed: {e}");
-            STATE.store(STATE_EXITED, Ordering::SeqCst);
-            return TIKV_EMBED_BAD_REQUEST;
-        }
-    };
-    let config = match load_config(&matches) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("tikv-embed: {e}");
-            STATE.store(STATE_EXITED, Ordering::SeqCst);
-            return TIKV_EMBED_BAD_REQUEST;
-        }
-    };
 
     fips::maybe_enable();
+    CALLBACKS_DISABLED.store(false, Ordering::SeqCst);
     local::enable_embedded();
     let (service_event_tx, service_event_rx) = tikv_mpsc::unbounded();
     let tx = service_event_tx.clone();
     let thread = std::thread::Builder::new()
         .name("tikv-embed-main".to_owned())
         .spawn(move || {
+            let _exit_guard = ExitGuard;
             server::setup::initial_logger(&config);
             tikv::log_tikv_info(option_env!("TIKV_BUILD_TIME"));
             fips::log_status();
             config.memory.init();
-            match config.storage.engine {
-                EngineType::RaftKv => server::server::run_tikv(config, tx, service_event_rx),
-                EngineType::RaftKv2 => server::server2::run_tikv(config, tx, service_event_rx),
+            if !local::is_stop_requested() {
+                match config.storage.engine {
+                    EngineType::RaftKv => server::server::run_tikv(config, tx, service_event_rx),
+                    EngineType::RaftKv2 => server::server2::run_tikv(config, tx, service_event_rx),
+                }
             }
-            STATE.store(STATE_EXITED, Ordering::SeqCst);
         });
     match thread {
         Ok(handle) => {
-            *RUNTIME.lock().unwrap() = Some(Runtime {
+            *rt_guard = Some(Runtime {
                 service_event_tx,
                 thread: Some(handle),
             });
@@ -242,19 +364,22 @@ pub unsafe extern "C" fn tikv_embed_start(argv: *const *const c_char, argc: i32)
 /// `TIKV_EMBED_TIMEOUT`, or `TIKV_EMBED_EXITED` if TiKV stopped.
 #[unsafe(no_mangle)]
 pub extern "C" fn tikv_embed_wait_ready(timeout_ms: u64) -> i32 {
-    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
-    loop {
-        if local::is_ready() {
-            return TIKV_EMBED_OK;
+    catch_unwind(|| {
+        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
+        loop {
+            if local::is_ready() {
+                return TIKV_EMBED_OK;
+            }
+            if STATE.load(Ordering::SeqCst) == STATE_EXITED {
+                return TIKV_EMBED_EXITED;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return TIKV_EMBED_TIMEOUT;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if STATE.load(Ordering::SeqCst) == STATE_EXITED {
-            return TIKV_EMBED_EXITED;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return TIKV_EMBED_TIMEOUT;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    })
+    .unwrap_or(TIKV_EMBED_ERROR)
 }
 
 /// Returns the ID of the local store, or 0 before it is known.
@@ -379,7 +504,7 @@ pub struct TikvEmbedSyncMeta {
 unsafe fn checked_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         Some(&[])
-    } else if ptr.is_null() {
+    } else if ptr.is_null() || len > isize::MAX as usize {
         None
     } else {
         Some(unsafe { std::slice::from_raw_parts(ptr, len) })
@@ -459,13 +584,42 @@ unsafe fn to_fast_context<'a>(
 
 static DONE: OnceLock<DoneFn> = OnceLock::new();
 /// Installs the v2 borrowed-buffer completion callback for
-/// [`tikv_embed_submit`]. Only the first call has an effect.
+/// [`tikv_embed_submit`]. A null function pointer is ignored; only the first
+/// non-null call has an effect.
 #[unsafe(no_mangle)]
-pub extern "C" fn tikv_embed_set_done_v2(done: DoneFn) {
-    let _ = DONE.set(done);
+pub extern "C" fn tikv_embed_set_done_v2(done: Option<DoneFn>) {
+    if let Some(done) = done {
+        let _ = DONE.set(done);
+    }
+}
+
+fn encode_response_checked(
+    res: Result<
+        Result<kvproto::tikvpb::BatchCommandsResponseResponse, tikv::server::Error>,
+        Box<dyn std::any::Any + Send>,
+    >,
+) -> (i32, Vec<u8>) {
+    match res {
+        Ok(Ok(response)) => match response.write_to_bytes() {
+            Ok(buf) if buf.len() <= i32::MAX as usize => (TIKV_EMBED_OK, buf),
+            Ok(buf) => (
+                TIKV_EMBED_ERROR,
+                format!("response size {} exceeds 2GiB C ABI limit", buf.len()).into_bytes(),
+            ),
+            Err(e) => (
+                TIKV_EMBED_ERROR,
+                format!("encode response: {e}").into_bytes(),
+            ),
+        },
+        Ok(Err(e)) => (TIKV_EMBED_ERROR, e.to_string().into_bytes()),
+        Err(_) => (TIKV_EMBED_ERROR, b"local request panicked".to_vec()),
+    }
 }
 
 fn complete(done: DoneFn, token: u64, code: i32, buf: Vec<u8>) {
+    let Some(_cb_guard) = enter_callback_gate() else {
+        return;
+    };
     let ptr = if buf.is_empty() {
         std::ptr::null()
     } else {
@@ -500,6 +654,7 @@ pub unsafe extern "C" fn tikv_embed_call_sync(
     if out_len.is_null() || heap_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     // SAFETY: checked non-null above; caller guarantees writability.
     unsafe {
         *out_len = 0;
@@ -586,6 +741,7 @@ pub unsafe extern "C" fn tikv_embed_get_sync(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -707,6 +863,7 @@ pub unsafe extern "C" fn tikv_embed_batch_get_sync(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -898,6 +1055,7 @@ pub unsafe extern "C" fn tikv_embed_pessimistic_lock_sync(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -1077,6 +1235,7 @@ pub unsafe extern "C" fn tikv_embed_pessimistic_lock_batch_sync(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -1345,6 +1504,7 @@ pub unsafe extern "C" fn tikv_embed_cop_sync(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -1480,6 +1640,9 @@ struct PrewriteRendezvous {
 }
 
 fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewriteResponse>) {
+    let Some(_cb_guard) = enter_callback_gate() else {
+        return;
+    };
     match res {
         Some(resp) => match resp.outcome {
             local::FastPrewriteOutcome::Committed { one_pc_commit_ts } => {
@@ -1494,12 +1657,76 @@ fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewr
                 buf[56..64].copy_from_slice(&resp.processed_versions_size.to_le_bytes());
                 done(token, TIKV_EMBED_PREWRITE_OK, buf.as_ptr(), buf.len());
             }
+            local::FastPrewriteOutcome::WriteError(msg) => {
+                let bytes = msg.as_bytes();
+                if bytes.is_empty() {
+                    let fallback = b"embedded 1pc prewrite write error";
+                    done(token, TIKV_EMBED_ERROR, fallback.as_ptr(), fallback.len());
+                } else {
+                    done(token, TIKV_EMBED_ERROR, bytes.as_ptr(), bytes.len());
+                }
+            }
             local::FastPrewriteOutcome::WriteConflict { .. } => {
+                let msg = b"unexpected async write conflict after proposal";
+                done(token, TIKV_EMBED_ERROR, msg.as_ptr(), msg.len());
+            }
+            local::FastPrewriteOutcome::Fallback => {
+                // Guaranteed-uncommitted pre-apply Raft/region rejection
+                // (`EpochNotMatch`, `NotLeader`, `ServerIsBusy`, etc.): safely
+                // fall back to standard `client-go` retry/backoff (`C-01`).
                 done(token, TIKV_EMBED_WOULD_BLOCK, std::ptr::null(), 0);
             }
         },
         None => {
-            done(token, TIKV_EMBED_WOULD_BLOCK, std::ptr::null(), 0);
+            // Unexpected `None` after submission MUST still map to
+            // `TIKV_EMBED_ERROR` as defense-in-depth (`F-01`).
+            let msg = b"embedded 1pc prewrite aborted after proposal";
+            done(token, TIKV_EMBED_ERROR, msg.as_ptr(), msg.len());
+        }
+    }
+}
+
+fn deliver_prewrite_rv(
+    rv: &Arc<PrewriteRendezvous>,
+    done: DoneFn,
+    token: u64,
+    res: Option<local::FastPrewriteResponse>,
+) {
+    let Ok(mut slot) = rv.slot.lock() else {
+        return;
+    };
+    if matches!(*slot, PrewriteSlot::Detached) {
+        drop(slot);
+        complete_prewrite_done(done, token, res);
+    } else {
+        *slot = PrewriteSlot::Done(res);
+        drop(slot);
+        rv.cv.notify_one();
+    }
+}
+
+struct PrewritePanicFallback {
+    completed: Arc<AtomicBool>,
+    on_panic: Option<Box<dyn FnOnce(Option<local::FastPrewriteResponse>) + Send>>,
+}
+
+impl Drop for PrewritePanicFallback {
+    fn drop(&mut self) {
+        if !self.completed.swap(true, Ordering::AcqRel) {
+            if let Some(cb) = self.on_panic.take() {
+                cb(Some(local::FastPrewriteResponse {
+                    outcome: local::FastPrewriteOutcome::WriteError(
+                        "async 1pc prewrite future panicked or dropped".to_owned(),
+                    ),
+                    total_rpc_wall_time_ns: 0,
+                    process_wall_time_ns: 0,
+                    wait_wall_time_ns: 0,
+                    get_snapshot_nanos: 0,
+                    total_versions: 0,
+                    processed_versions: 0,
+                    processed_versions_size: 0,
+                }));
+            }
         }
     }
 }
@@ -1582,6 +1809,19 @@ unsafe fn write_prewrite_response_sync(
             }
             TIKV_EMBED_WRITE_CONFLICT
         }
+        local::FastPrewriteOutcome::WriteError(msg) => {
+            let bytes = if msg.is_empty() {
+                b"embedded 1pc prewrite write error".to_vec()
+            } else {
+                msg.into_bytes()
+            };
+            unsafe {
+                write_value_out(bytes, out_buf, out_cap, out_len, heap_out);
+                *meta_out = meta;
+            }
+            TIKV_EMBED_ERROR
+        }
+        local::FastPrewriteOutcome::Fallback => TIKV_EMBED_WOULD_BLOCK,
     }
 }
 
@@ -1640,6 +1880,7 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
     if out_len.is_null() || heap_out.is_null() || meta_out.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     unsafe {
         *out_len = 0;
         *heap_out = std::ptr::null_mut();
@@ -1715,7 +1956,7 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                 for i in 1..mutations.len() {
                     for j in 0..i {
                         if mutations[i].key == mutations[j].key {
-                            return TIKV_EMBED_BAD_REQUEST;
+                            return TIKV_EMBED_WOULD_BLOCK;
                         }
                     }
                 }
@@ -1723,7 +1964,7 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                 let mut seen = std::collections::HashSet::with_capacity(mutations.len());
                 for m in &mutations {
                     if !seen.insert(m.key) {
-                        return TIKV_EMBED_BAD_REQUEST;
+                        return TIKV_EMBED_WOULD_BLOCK;
                     }
                 }
             }
@@ -1742,12 +1983,27 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
             skip_constraint_check: skip_constraint_check != 0,
         };
         if wait_us == 0 {
+            IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
+            let guard = AsyncGuard;
+            let completed = Arc::new(AtomicBool::new(false));
+            let completed_cb = completed.clone();
             let on_done = Box::new(move |res: Option<local::FastPrewriteResponse>| {
-                complete_prewrite_done(done, token, res);
+                if !completed_cb.swap(true, Ordering::AcqRel) {
+                    complete_prewrite_done(done, token, res);
+                }
             });
             return match local::try_prewrite_submit_fast(fast_req, on_done) {
                 local::FastPrewriteSubmit::Pending(fut) => {
-                    poll_future_notify(fut);
+                    poll_future_notify(async move {
+                        let _guard = guard;
+                        let _fallback = PrewritePanicFallback {
+                            completed,
+                            on_panic: Some(Box::new(move |res| {
+                                complete_prewrite_done(done, token, res);
+                            })),
+                        };
+                        let _ = AssertUnwindSafe(fut).catch_unwind().await;
+                    });
                     TIKV_EMBED_PENDING
                 }
                 local::FastPrewriteSubmit::Fallback => TIKV_EMBED_WOULD_BLOCK,
@@ -1775,22 +2031,33 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
             cv: Condvar::new(),
         });
         let rv2 = rv.clone();
+        let rv3 = rv.clone();
+        IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
+        let guard = AsyncGuard;
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_cb = completed.clone();
         let on_done = Box::new(move |res: Option<local::FastPrewriteResponse>| {
-            let mut slot = rv2.slot.lock().unwrap();
-            if matches!(*slot, PrewriteSlot::Detached) {
-                drop(slot);
-                complete_prewrite_done(done, token, res);
-            } else {
-                *slot = PrewriteSlot::Done(res);
-                drop(slot);
-                rv2.cv.notify_one();
+            if !completed_cb.swap(true, Ordering::AcqRel) {
+                deliver_prewrite_rv(&rv2, done, token, res);
             }
         });
         match local::try_prewrite_submit_fast(fast_req, on_done) {
             local::FastPrewriteSubmit::Pending(fut) => {
-                poll_future_notify(fut);
-                let deadline = Instant::now().checked_add(Duration::from_micros(wait_us));
-                let mut slot = rv.slot.lock().unwrap();
+                poll_future_notify(async move {
+                    let _guard = guard;
+                    let _fallback = PrewritePanicFallback {
+                        completed,
+                        on_panic: Some(Box::new(move |res| {
+                            deliver_prewrite_rv(&rv3, done, token, res);
+                        })),
+                    };
+                    let _ = AssertUnwindSafe(fut).catch_unwind().await;
+                });
+                let deadline =
+                    Instant::now().checked_add(Duration::from_micros(wait_us.min(MAX_SYNC_WAIT_US)));
+                let Ok(mut slot) = rv.slot.lock() else {
+                    return TIKV_EMBED_ERROR;
+                };
                 loop {
                     if matches!(*slot, PrewriteSlot::Done(_)) {
                         let PrewriteSlot::Done(res) =
@@ -1800,24 +2067,55 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                         };
                         drop(slot);
                         return match res {
+                            Some(resp)
+                                if matches!(
+                                    resp.outcome,
+                                    local::FastPrewriteOutcome::WriteConflict { .. }
+                                ) =>
+                            {
+                                unsafe {
+                                    write_value_out(
+                                        b"unexpected async write conflict after proposal".to_vec(),
+                                        out_buf,
+                                        out_cap,
+                                        out_len,
+                                        heap_out,
+                                    );
+                                }
+                                TIKV_EMBED_ERROR
+                            }
                             Some(resp) => unsafe {
                                 write_prewrite_response_sync(
                                     resp, out_buf, out_cap, out_len, heap_out, meta_out,
                                 )
                             },
-                            None => TIKV_EMBED_WOULD_BLOCK,
+                            None => {
+                                unsafe {
+                                    write_value_out(
+                                        b"embedded 1pc prewrite aborted after proposal".to_vec(),
+                                        out_buf,
+                                        out_cap,
+                                        out_len,
+                                        heap_out,
+                                    );
+                                }
+                                TIKV_EMBED_ERROR
+                            }
                         };
                     }
-                    if let Some(deadline) = deadline {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            *slot = PrewriteSlot::Detached;
-                            return TIKV_EMBED_PENDING;
-                        }
-                        slot = rv.cv.wait_timeout(slot, deadline - now).unwrap().0;
-                    } else {
-                        slot = rv.cv.wait(slot).unwrap();
+                    let Some(deadline) = deadline else {
+                        *slot = PrewriteSlot::Detached;
+                        return TIKV_EMBED_PENDING;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        *slot = PrewriteSlot::Detached;
+                        return TIKV_EMBED_PENDING;
                     }
+                    slot = match rv.cv.wait_timeout(slot, deadline - now) {
+                        Ok((g, _)) => g,
+                        Err(_) => return TIKV_EMBED_ERROR,
+                    };
                 }
             }
             local::FastPrewriteSubmit::Fallback => TIKV_EMBED_WOULD_BLOCK,
@@ -1895,9 +2193,24 @@ pub unsafe extern "C" fn tikv_embed_submit(
     resp: *mut *mut u8,
     resp_len: *mut usize,
 ) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        tikv_embed_submit_inner(req, req_len, token, wait_us, resp, resp_len)
+    }))
+    .unwrap_or(TIKV_EMBED_ERROR)
+}
+
+unsafe fn tikv_embed_submit_inner(
+    req: *const u8,
+    req_len: usize,
+    token: u64,
+    wait_us: u64,
+    resp: *mut *mut u8,
+    resp_len: *mut usize,
+) -> i32 {
     if resp.is_null() || resp_len.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     // SAFETY: checked non-null above; caller guarantees writability.
     unsafe {
         *resp = std::ptr::null_mut();
@@ -1916,6 +2229,11 @@ pub unsafe extern "C" fn tikv_embed_submit(
     if request.merge_from_bytes(bytes).is_err() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    // Increment `IN_FLIGHT_ASYNC` before `local::call` so `tikv_embed_stop`
+    // cannot observe `IN_FLIGHT_ASYNC == 0` between `local::call`'s
+    // `ActiveGuard` drop and future submission.
+    IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
+    let guard = AsyncGuard;
     let fut = match catch_unwind(AssertUnwindSafe(|| local::call(request))) {
         Ok(Some(fut)) => fut,
         Ok(None) => return TIKV_EMBED_UNAVAILABLE,
@@ -1923,17 +2241,10 @@ pub unsafe extern "C" fn tikv_embed_submit(
     };
     if wait_us == 0 {
         poll_future_notify(async move {
-            let (code, buf) = match AssertUnwindSafe(fut).catch_unwind().await {
-                Ok(Ok(response)) => match response.write_to_bytes() {
-                    Ok(buf) => (TIKV_EMBED_OK, buf),
-                    Err(e) => (
-                        TIKV_EMBED_ERROR,
-                        format!("encode response: {e}").into_bytes(),
-                    ),
-                },
-                Ok(Err(e)) => (TIKV_EMBED_ERROR, e.to_string().into_bytes()),
-                Err(_) => (TIKV_EMBED_ERROR, b"local request panicked".to_vec()),
-            };
+            let _guard = guard;
+            let res = AssertUnwindSafe(fut).catch_unwind().await;
+            let (code, buf) = catch_unwind(AssertUnwindSafe(|| encode_response_checked(res)))
+                .unwrap_or_else(|_| (TIKV_EMBED_ERROR, b"encode response panicked".to_vec()));
             complete(done, token, code, buf);
         });
         return TIKV_EMBED_PENDING;
@@ -1944,18 +2255,13 @@ pub unsafe extern "C" fn tikv_embed_submit(
     });
     let rv2 = rv.clone();
     poll_future_notify(async move {
-        let (code, buf) = match AssertUnwindSafe(fut).catch_unwind().await {
-            Ok(Ok(response)) => match response.write_to_bytes() {
-                Ok(buf) => (TIKV_EMBED_OK, buf),
-                Err(e) => (
-                    TIKV_EMBED_ERROR,
-                    format!("encode response: {e}").into_bytes(),
-                ),
-            },
-            Ok(Err(e)) => (TIKV_EMBED_ERROR, e.to_string().into_bytes()),
-            Err(_) => (TIKV_EMBED_ERROR, b"local request panicked".to_vec()),
+        let _guard = guard;
+        let res = AssertUnwindSafe(fut).catch_unwind().await;
+        let (code, buf) = catch_unwind(AssertUnwindSafe(|| encode_response_checked(res)))
+            .unwrap_or_else(|_| (TIKV_EMBED_ERROR, b"encode response panicked".to_vec()));
+        let Ok(mut slot) = rv2.slot.lock() else {
+            return;
         };
-        let mut slot = rv2.slot.lock().unwrap();
         if matches!(*slot, Slot::Detached) {
             drop(slot);
             complete(done, token, code, buf);
@@ -1965,8 +2271,11 @@ pub unsafe extern "C" fn tikv_embed_submit(
             rv2.cv.notify_one();
         }
     });
-    let deadline = Instant::now().checked_add(Duration::from_micros(wait_us));
-    let mut slot = rv.slot.lock().unwrap();
+    let deadline =
+        Instant::now().checked_add(Duration::from_micros(wait_us.min(MAX_SYNC_WAIT_US)));
+    let Ok(mut slot) = rv.slot.lock() else {
+        return TIKV_EMBED_ERROR;
+    };
     loop {
         if let Slot::Done(..) = *slot {
             let Slot::Done(code, buf) = std::mem::replace(&mut *slot, Slot::Detached) else {
@@ -1975,16 +2284,19 @@ pub unsafe extern "C" fn tikv_embed_submit(
             into_raw(buf, resp, resp_len);
             return code;
         }
-        if let Some(deadline) = deadline {
-            let now = Instant::now();
-            if now >= deadline {
-                *slot = Slot::Detached;
-                return TIKV_EMBED_PENDING;
-            }
-            slot = rv.cv.wait_timeout(slot, deadline - now).unwrap().0;
-        } else {
-            slot = rv.cv.wait(slot).unwrap();
+        let Some(deadline) = deadline else {
+            *slot = Slot::Detached;
+            return TIKV_EMBED_PENDING;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            *slot = Slot::Detached;
+            return TIKV_EMBED_PENDING;
         }
+        slot = match rv.cv.wait_timeout(slot, deadline - now) {
+            Ok((g, _)) => g,
+            Err(_) => return TIKV_EMBED_ERROR,
+        };
     }
 }
 
@@ -2003,9 +2315,21 @@ pub unsafe extern "C" fn tikv_embed_health_feedback(
     out_len: *mut usize,
     interval_ms: *mut u64,
 ) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        tikv_embed_health_feedback_inner(out, out_len, interval_ms)
+    }))
+    .unwrap_or(TIKV_EMBED_ERROR)
+}
+
+unsafe fn tikv_embed_health_feedback_inner(
+    out: *mut *mut u8,
+    out_len: *mut usize,
+    interval_ms: *mut u64,
+) -> i32 {
     if out.is_null() || out_len.is_null() || interval_ms.is_null() {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let _sync_guard = SyncActiveGuard::enter();
     // SAFETY: checked non-null above; caller guarantees writability.
     unsafe {
         *out = std::ptr::null_mut();
@@ -2015,15 +2339,19 @@ pub unsafe extern "C" fn tikv_embed_health_feedback(
     let Ok(Some((feedback, interval))) = catch_unwind(local::health_feedback) else {
         return TIKV_EMBED_UNAVAILABLE;
     };
-    match feedback.write_to_bytes() {
-        Ok(buf) => {
-            into_raw(buf, out, out_len);
-            // SAFETY: guaranteed by the caller.
-            unsafe { *interval_ms = interval.as_millis() as u64 };
-            TIKV_EMBED_OK
-        }
-        Err(_) => TIKV_EMBED_ERROR,
-    }
+    let buf = match feedback.write_to_bytes() {
+        Ok(b) if b.len() <= i32::MAX as usize => b,
+        _ => return TIKV_EMBED_ERROR,
+    };
+    into_raw(buf, out, out_len);
+    let ms = if interval.is_zero() {
+        0
+    } else {
+        (interval.as_millis().min(u64::MAX as u128) as u64).max(1)
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe { *interval_ms = ms };
+    TIKV_EMBED_OK
 }
 
 /// Releases a heap buffer returned via `*resp` from [`tikv_embed_submit`],
@@ -2049,33 +2377,96 @@ pub unsafe extern "C" fn tikv_embed_free(ptr: *mut u8, len: usize) {
 /// (`server.graceful-shutdown-timeout`).
 #[unsafe(no_mangle)]
 pub extern "C" fn tikv_embed_stop(graceful: bool, timeout_ms: u64) -> i32 {
-    local::set_ready(false);
-    let mut guard = RUNTIME.lock().unwrap();
-    let Some(runtime) = guard.as_mut() else {
-        return TIKV_EMBED_OK;
-    };
-    let event = if graceful {
-        ServiceEvent::GracefulShutdown
-    } else {
-        ServiceEvent::Exit
-    };
-    let _ = runtime.service_event_tx.send(event);
-    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
-    while STATE.load(Ordering::SeqCst) != STATE_EXITED {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return TIKV_EMBED_TIMEOUT;
+    catch_unwind(|| {
+        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
+        {
+            let Ok(mut guard) = RUNTIME.lock() else {
+                return TIKV_EMBED_ERROR;
+            };
+            local::set_drain_timeout(Duration::from_millis(timeout_ms));
+            let Some(runtime) = guard.as_mut() else {
+                local::request_stop();
+                let wait_until =
+                    deadline.or_else(|| Instant::now().checked_add(Duration::from_secs(1)));
+                while has_in_flight_sync() || IN_FLIGHT_ASYNC.load(Ordering::SeqCst) > 0 {
+                    if wait_until.is_some_and(|d| Instant::now() >= d) {
+                        let _ = disable_and_drain_callbacks(
+                            Instant::now().checked_add(Duration::from_millis(200)),
+                        );
+                        return TIKV_EMBED_TIMEOUT;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let drained = disable_and_drain_callbacks(wait_until);
+                return if drained {
+                    TIKV_EMBED_OK
+                } else {
+                    TIKV_EMBED_TIMEOUT
+                };
+            };
+            let event = if graceful {
+                ServiceEvent::GracefulShutdown
+            } else {
+                ServiceEvent::Exit
+            };
+            // Send shutdown event BEFORE `local::request_stop()` (`C-04`) while
+            // holding `RUNTIME.lock()` so `tikv-embed-main` never misses the
+            // shutdown event and `tikv_embed_start_inner` cannot overwrite
+            // `STOP_REQUESTED`.
+            let _ = runtime.service_event_tx.send(event);
+            local::request_stop();
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if let Some(handle) = runtime.thread.take() {
-        let _ = handle.join();
-    }
-    TIKV_EMBED_OK
+
+        while STATE.load(Ordering::SeqCst) != STATE_EXITED {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                let grace = Instant::now().checked_add(Duration::from_millis(200));
+                let _ = disable_and_drain_callbacks(grace);
+                return TIKV_EMBED_TIMEOUT;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let handle = RUNTIME
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().and_then(|r| r.thread.take()));
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        // Drain any remaining in-flight sync FFI calls and async futures within
+        // `deadline`, then disable and drain active callbacks so Go runtime
+        // teardown cannot be entered while Rust code is still executing (`C-02`).
+        let mut timed_out = false;
+        while has_in_flight_sync() || IN_FLIGHT_ASYNC.load(Ordering::SeqCst) > 0 {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cb_deadline = if timed_out {
+            Instant::now().checked_add(Duration::from_millis(200))
+        } else {
+            deadline
+        };
+        if !disable_and_drain_callbacks(cb_deadline) {
+            timed_out = true;
+        }
+        if timed_out {
+            TIKV_EMBED_TIMEOUT
+        } else {
+            TIKV_EMBED_OK
+        }
+    })
+    .unwrap_or(TIKV_EMBED_ERROR)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Condvar, Mutex};
+    use std::{
+        ffi::CString,
+        sync::{Condvar, Mutex},
+    };
 
     use futures::{FutureExt, future::BoxFuture};
     use kvproto::tikvpb::{BatchCommandsRequestRequest, BatchCommandsResponseResponse};
@@ -2288,6 +2679,120 @@ mod tests {
             }))
         }
 
+        fn try_prewrite_submit_fast(
+            &mut self,
+            req: local::FastPrewriteRequest<'_>,
+            on_done: Box<dyn FnOnce(Option<local::FastPrewriteResponse>) + Send>,
+        ) -> local::FastPrewriteSubmit {
+            let key = req.mutations[0].key;
+            if key == b"block" {
+                return local::FastPrewriteSubmit::Fallback;
+            }
+            if key == b"epoch_fallback" {
+                return local::FastPrewriteSubmit::Pending(
+                    async move {
+                        on_done(Some(local::FastPrewriteResponse {
+                            outcome: local::FastPrewriteOutcome::Fallback,
+                            total_rpc_wall_time_ns: 0,
+                            process_wall_time_ns: 0,
+                            wait_wall_time_ns: 0,
+                            get_snapshot_nanos: 0,
+                            total_versions: 0,
+                            processed_versions: 0,
+                            processed_versions_size: 0,
+                        }));
+                    }
+                    .boxed(),
+                );
+            }
+            if key == b"write_err" {
+                return local::FastPrewriteSubmit::Pending(
+                    async move {
+                        on_done(Some(local::FastPrewriteResponse {
+                            outcome: local::FastPrewriteOutcome::WriteError(
+                                "post-proposal stale command".to_owned(),
+                            ),
+                            total_rpc_wall_time_ns: 0,
+                            process_wall_time_ns: 0,
+                            wait_wall_time_ns: 0,
+                            get_snapshot_nanos: 0,
+                            total_versions: 0,
+                            processed_versions: 0,
+                            processed_versions_size: 0,
+                        }));
+                    }
+                    .boxed(),
+                );
+            }
+            if key == b"panic_before_done" {
+                return local::FastPrewriteSubmit::Pending(
+                    async move {
+                        let _keep = on_done;
+                        panic!("simulated post-proposal panic before on_done");
+                    }
+                    .boxed(),
+                );
+            }
+            if key == b"panic_after_done" {
+                let min_commit_ts = req.min_commit_ts;
+                return local::FastPrewriteSubmit::Pending(
+                    async move {
+                        on_done(Some(local::FastPrewriteResponse {
+                            outcome: local::FastPrewriteOutcome::Committed {
+                                one_pc_commit_ts: min_commit_ts + 2,
+                            },
+                            total_rpc_wall_time_ns: 100,
+                            process_wall_time_ns: 50,
+                            wait_wall_time_ns: 50,
+                            get_snapshot_nanos: 10,
+                            total_versions: 1,
+                            processed_versions: 1,
+                            processed_versions_size: 8,
+                        }));
+                        panic!("simulated panic after on_done");
+                    }
+                    .boxed(),
+                );
+            }
+            if key == b"conflict" {
+                return local::FastPrewriteSubmit::Immediate(Ok(local::FastPrewriteResponse {
+                    outcome: local::FastPrewriteOutcome::WriteConflict {
+                        start_ts: req.start_version,
+                        conflict_ts: 50,
+                        conflict_commit_ts: 55,
+                        reason: 1,
+                        key: key.to_vec(),
+                        primary: req.primary.to_vec(),
+                    },
+                    total_rpc_wall_time_ns: 500,
+                    process_wall_time_ns: 300,
+                    wait_wall_time_ns: 0,
+                    get_snapshot_nanos: 100,
+                    total_versions: 1,
+                    processed_versions: 1,
+                    processed_versions_size: 4,
+                }));
+            }
+            let min_commit_ts = req.min_commit_ts;
+            local::FastPrewriteSubmit::Pending(
+                async move {
+                    on_done(Some(local::FastPrewriteResponse {
+                        outcome: local::FastPrewriteOutcome::Committed {
+                            one_pc_commit_ts: min_commit_ts + 2,
+                        },
+                        total_rpc_wall_time_ns: 1000,
+                        process_wall_time_ns: 600,
+                        wait_wall_time_ns: 400,
+                        get_snapshot_nanos: 100,
+                        total_versions: 1,
+                        processed_versions: 1,
+                        processed_versions_size: 8,
+                    }));
+                }
+                .boxed(),
+            )
+        }
+
         fn clone_box(&self) -> Box<dyn LocalKvService> {
             Box::new(self.clone())
         }
@@ -2334,9 +2839,25 @@ mod tests {
             (rc, data)
         };
         assert_eq!(tikv_embed_abi_version(), TIKV_EMBED_ABI_VERSION);
+        // Invalid --labels / --capacity must return BAD_REQUEST (never abort across extern "C")
+        // and leave STATE_IDLE so subsequent calls do not return ALREADY_STARTED.
+        let bad_label = CString::new("--labels=badlabel").unwrap();
+        let bad_argv = [bad_label.as_ptr()];
+        assert_eq!(
+            unsafe { tikv_embed_start(bad_argv.as_ptr(), 1) },
+            TIKV_EMBED_BAD_REQUEST
+        );
+        let bad_cap = CString::new("--capacity=not-a-size").unwrap();
+        let bad_cap_argv = [bad_cap.as_ptr()];
+        assert_eq!(
+            unsafe { tikv_embed_start(bad_cap_argv.as_ptr(), 1) },
+            TIKV_EMBED_BAD_REQUEST
+        );
+        // Null callback pointer is safely ignored.
+        tikv_embed_set_done_v2(None);
         // No callback installed yet: not accepted.
         assert_eq!(submit(&req, 1, 0).0, TIKV_EMBED_UNAVAILABLE);
-        tikv_embed_set_done_v2(record);
+        tikv_embed_set_done_v2(Some(record));
         // Not ready: not accepted.
         assert_eq!(submit(&req, 2, 0).0, TIKV_EMBED_UNAVAILABLE);
 
@@ -3116,15 +3637,50 @@ mod tests {
                 TIKV_EMBED_BAD_REQUEST
             );
 
-            // Prewrite validation: empty primary and duplicate mutation keys must return
-            // BAD_REQUEST.
-            let mut packed_one = Vec::new();
-            packed_one.extend_from_slice(&0i32.to_le_bytes()); // Op::Put
-            packed_one.extend_from_slice(&0i32.to_le_bytes()); // Assertion::None
-            packed_one.extend_from_slice(&2u32.to_le_bytes());
-            packed_one.extend_from_slice(&2u32.to_le_bytes());
-            packed_one.extend_from_slice(b"k1");
-            packed_one.extend_from_slice(b"v1");
+            // Oversized req_len (> isize::MAX) returns BAD_REQUEST safely.
+            {
+                let (mut out_p, mut out_l) = (std::ptr::null_mut(), 0usize);
+                assert_eq!(
+                    unsafe {
+                        tikv_embed_submit(
+                            req.as_ptr(),
+                            (isize::MAX as usize) + 1,
+                            9000,
+                            1000,
+                            &mut out_p,
+                            &mut out_l,
+                        )
+                    },
+                    TIKV_EMBED_BAD_REQUEST
+                );
+            }
+
+            let pack_mut = |k: &[u8], v: &[u8]| -> Vec<u8> {
+                let mut m = Vec::with_capacity(16 + k.len() + v.len());
+                m.extend_from_slice(&0i32.to_le_bytes()); // Op::Put
+                m.extend_from_slice(&0i32.to_le_bytes()); // Assertion::None
+                m.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                m.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                m.extend_from_slice(k);
+                m.extend_from_slice(v);
+                m
+            };
+            let wait_done_token = |want_tok: u64| -> (i32, Vec<u8>) {
+                let mut done = DONE_CALLS.lock().unwrap();
+                loop {
+                    if let Some(pos) = done.iter().position(|(t, ..)| *t == want_tok) {
+                        let (_, code, data) = done.remove(pos);
+                        return (code, data);
+                    }
+                    let (d, timeout) = DONE_CV.wait_timeout(done, Duration::from_secs(5)).unwrap();
+                    assert!(!timeout.timed_out(), "missing prewrite callback {want_tok}");
+                    done = d;
+                }
+            };
+
+            // Prewrite validation: empty primary returns BAD_REQUEST, while duplicate
+            // mutation keys fall back cleanly with WOULD_BLOCK (F-22).
+            let packed_one = pack_mut(b"k1", b"v1");
             assert_eq!(
                 unsafe {
                     tikv_embed_prewrite_submit(
@@ -3189,8 +3745,262 @@ mod tests {
                         &mut meta,
                     )
                 },
-                TIKV_EMBED_BAD_REQUEST
+                TIKV_EMBED_WOULD_BLOCK
             );
+
+            // Post-proposal WriteError must map to TIKV_EMBED_ERROR (never WOULD_BLOCK).
+            let m_err = pack_mut(b"write_err", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9003,
+                        0,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_err.as_ptr(),
+                        m_err.len(),
+                        1,
+                        b"write_err".as_ptr(),
+                        9,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PENDING
+            );
+            let (code, data) = wait_done_token(9003);
+            assert_eq!(code, TIKV_EMBED_ERROR);
+            assert!(std::str::from_utf8(&data).unwrap().contains("stale command"));
+
+            // Panicking future before on_done must deliver TIKV_EMBED_ERROR without hanging.
+            let m_panic = pack_mut(b"panic_before_done", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9004,
+                        0,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_panic.as_ptr(),
+                        m_panic.len(),
+                        1,
+                        b"panic_before_done".as_ptr(),
+                        17,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PENDING
+            );
+            let (code, _) = wait_done_token(9004);
+            assert_eq!(code, TIKV_EMBED_ERROR);
+
+            // Panic after on_done on first poll must still return PENDING (no double completion).
+            let m_panic_after = pack_mut(b"panic_after_done", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9005,
+                        0,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_panic_after.as_ptr(),
+                        m_panic_after.len(),
+                        1,
+                        b"panic_after_done".as_ptr(),
+                        16,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PENDING
+            );
+            let (code, data) = wait_done_token(9005);
+            assert_eq!(code, TIKV_EMBED_PREWRITE_OK);
+            assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 13);
+
+            // Sync wait with WriteError (and overflowing wait_us clamped) returns TIKV_EMBED_ERROR.
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9006,
+                        u64::MAX,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_err.as_ptr(),
+                        m_err.len(),
+                        1,
+                        b"write_err".as_ptr(),
+                        9,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_ERROR
+            );
+            assert!(
+                std::str::from_utf8(&bg_buf[..out_len])
+                    .unwrap()
+                    .contains("stale command")
+            );
+
+            // R-07: `disable_and_drain_callbacks` honors its deadline instead of
+            // tight-spinning forever when an active callback guard is held, then
+            // drains cleanly once released.
+            let held = enter_callback_gate().expect("callback gate should be enabled");
+            let t0 = Instant::now();
+            assert!(!disable_and_drain_callbacks(Some(
+                Instant::now() + Duration::from_millis(25)
+            )));
+            assert!(t0.elapsed() < Duration::from_millis(250));
+            assert!(enter_callback_gate().is_none());
+            drop(held);
+            assert!(disable_and_drain_callbacks(Some(
+                Instant::now() + Duration::from_millis(200)
+            )));
+            CALLBACKS_DISABLED.store(false, Ordering::SeqCst);
+
+            // C-01: Guaranteed-uncommitted `FastPrewriteOutcome::Fallback` must
+            // map to `TIKV_EMBED_WOULD_BLOCK` across both async callback and
+            // sync wait.
+            let m_epoch = pack_mut(b"epoch_fallback", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9007,
+                        0,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_epoch.as_ptr(),
+                        m_epoch.len(),
+                        1,
+                        b"epoch_fallback".as_ptr(),
+                        14,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PENDING
+            );
+            let (code, data) = wait_done_token(9007);
+            assert_eq!(code, TIKV_EMBED_WOULD_BLOCK);
+            assert!(data.is_empty());
+
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9008,
+                        50_000,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_epoch.as_ptr(),
+                        m_epoch.len(),
+                        1,
+                        b"epoch_fallback".as_ptr(),
+                        14,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_WOULD_BLOCK
+            );
+
+            // C-02: `tikv_embed_stop` must return `TIKV_EMBED_TIMEOUT` if an
+            // in-flight sync FFI guard has not exited within `timeout_ms`.
+            let sync_held = SyncActiveGuard::enter();
+            assert!(has_in_flight_sync());
+            assert_eq!(tikv_embed_stop(true, 20), TIKV_EMBED_TIMEOUT);
+            drop(sync_held);
+            assert!(!has_in_flight_sync());
+            assert_eq!(tikv_embed_stop(true, 200), TIKV_EMBED_OK);
+            CALLBACKS_DISABLED.store(false, Ordering::SeqCst);
+            // Re-enable local readiness for remaining test assertions below.
+            local::enable_embedded();
+            local::set_ready(true);
         }
 
         // Echo reports no health feedback.

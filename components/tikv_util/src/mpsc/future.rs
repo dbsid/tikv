@@ -4,7 +4,10 @@
 
 use std::{
     pin::Pin,
-    sync::atomic::{self, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -89,24 +92,22 @@ const SENDER_COUNT_BASE: usize = 1 << 1;
 const RECEIVER_COUNT_BASE: usize = 1;
 
 pub struct Sender<T> {
-    queue: *mut Queue<T>,
+    queue: Arc<Queue<T>>,
 }
 
 impl<T: Send> Sender<T> {
     /// Sends the message with predefined wake policy.
     #[inline]
     pub fn send(&self, t: T) -> Result<(), SendError<T>> {
-        let policy = unsafe { (*self.queue).policy };
-        self.send_with(t, policy)
+        self.send_with(t, self.queue.policy)
     }
 
     /// Sends the message with the specified wake policy.
     #[inline]
     pub fn send_with(&self, t: T, policy: WakePolicy) -> Result<(), SendError<T>> {
-        let queue = unsafe { &*self.queue };
-        if queue.liveness.load(Ordering::Acquire) & RECEIVER_COUNT_BASE != 0 {
-            let res = queue.queue.push_back(t);
-            queue.wake(policy);
+        if self.queue.liveness.load(Ordering::Acquire) & RECEIVER_COUNT_BASE != 0 {
+            let res = self.queue.queue.push_back(t);
+            self.queue.wake(policy);
             return res;
         }
         Err(SendError(t))
@@ -115,36 +116,34 @@ impl<T: Send> Sender<T> {
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
-        let queue = unsafe { &*self.queue };
-        queue
+        self.queue
             .liveness
             .fetch_add(SENDER_COUNT_BASE, Ordering::Relaxed);
-        Self { queue: self.queue }
+        Self {
+            queue: Arc::clone(&self.queue),
+        }
     }
 }
 
 impl<T> Drop for Sender<T> {
     #[inline]
     fn drop(&mut self) {
-        let queue = unsafe { &*self.queue };
-        let previous = queue
+        let previous = self
+            .queue
             .liveness
             .fetch_sub(SENDER_COUNT_BASE, Ordering::Release);
         if previous == SENDER_COUNT_BASE | RECEIVER_COUNT_BASE {
             // The last sender is dropped, we need to wake up the receiver.
-            queue.waker.wake();
-        } else if previous == SENDER_COUNT_BASE {
-            atomic::fence(Ordering::Acquire);
-            drop(unsafe { Box::from_raw(self.queue) });
+            // `self.queue` (Arc) keeps `Queue<T>` alive across `wake()` even if
+            // `Receiver::drop` runs concurrently after observing `liveness`.
+            fail::fail_point!("future_mpsc_before_sender_drop_wake");
+            self.queue.waker.wake();
         }
     }
 }
 
-unsafe impl<T: Send> Send for Sender<T> {}
-unsafe impl<T: Send> Sync for Sender<T> {}
-
 pub struct Receiver<T> {
-    queue: *mut Queue<T>,
+    queue: Arc<Queue<T>>,
 }
 
 impl<T: Send> Stream for Receiver<T> {
@@ -152,7 +151,7 @@ impl<T: Send> Stream for Receiver<T> {
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let queue = unsafe { &*self.queue };
+        let queue = &*self.queue;
         if let Some(t) = queue.queue.pop_front() {
             return Poll::Ready(Some(t));
         }
@@ -181,7 +180,7 @@ impl<T: Send> Stream for Receiver<T> {
 impl<T: Send> Receiver<T> {
     #[inline]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let queue = unsafe { &*self.queue };
+        let queue = &*self.queue;
         if let Some(t) = queue.queue.pop_front() {
             return Ok(t);
         }
@@ -209,19 +208,11 @@ impl<T: Send> Receiver<T> {
 impl<T> Drop for Receiver<T> {
     #[inline]
     fn drop(&mut self) {
-        let queue = unsafe { &*self.queue };
-        if RECEIVER_COUNT_BASE
-            == queue
-                .liveness
-                .fetch_sub(RECEIVER_COUNT_BASE, Ordering::Release)
-        {
-            atomic::fence(Ordering::Acquire);
-            drop(unsafe { Box::from_raw(self.queue) });
-        }
+        self.queue
+            .liveness
+            .fetch_sub(RECEIVER_COUNT_BASE, Ordering::Release);
     }
 }
-
-unsafe impl<T: Send> Send for Receiver<T> {}
 
 #[inline]
 pub fn unbounded<T>(policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
@@ -234,13 +225,18 @@ pub fn bounded<T>(cap: usize, policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
 }
 
 fn with_queue<T>(queue: QueueType<T>, policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
-    let queue = Box::into_raw(Box::new(Queue {
+    let queue = Arc::new(Queue {
         queue,
         waker: AtomicWaker::new(),
         liveness: AtomicUsize::new(SENDER_COUNT_BASE | RECEIVER_COUNT_BASE),
         policy,
-    }));
-    (Sender { queue }, Receiver { queue })
+    });
+    (
+        Sender {
+            queue: Arc::clone(&queue),
+        },
+        Receiver { queue },
+    )
 }
 
 /// `BatchReceiver` is a `futures::Stream`, which returns a batched type.
@@ -531,6 +527,28 @@ mod tests {
         assert_eq!(polled, Poll::Ready(Some(7)));
         assert_eq!(Pin::new(&mut rx).poll_next(&mut cx), Poll::Ready(None));
         drop(tx);
+    }
+
+    // Regression test for UAF when Receiver pops the last message and drops
+    // between Sender::drop decrementing liveness and calling waker.wake().
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_sender_drop_wake_after_receiver_drop_is_safe() {
+        let fp = "future_mpsc_before_sender_drop_wake";
+        let (tx, rx) = super::unbounded(WakePolicy::Immediately);
+        tx.send(42).unwrap();
+        let rx_slot = Arc::new(std::sync::Mutex::new(Some(rx)));
+        let rx_slot_cb = rx_slot.clone();
+        fail::cfg_callback(fp, move || {
+            if let Some(mut rx) = rx_slot_cb.lock().unwrap().take() {
+                assert_eq!(rx.try_recv(), Ok(42));
+                drop(rx);
+            }
+        })
+        .unwrap();
+        drop(tx);
+        fail::remove(fp);
+        assert!(rx_slot.lock().unwrap().is_none());
     }
 
     #[test]
