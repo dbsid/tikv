@@ -83,15 +83,31 @@ impl KeyHandleGuard {
     }
 
     pub fn with_lock<T>(&self, f: impl FnOnce(&mut Option<Lock>) -> T) -> T {
+        self.with_lock_one_pc(false, f)
+    }
+
+    /// Runs `f` with the per-key lock mutex held.
+    ///
+    /// When `may_be_one_pc` is `true` and this key does not yet hold a 1PC
+    /// lock, increments the table's `one_pc_lock_count` with `SeqCst` ordering
+    /// before invoking `f` so any `max_ts()` load inside `f` is ordered after
+    /// the counter publication (Dekker barrier with `ConcurrencyManager::max_ts`).
+    /// If `f` finishes or unwinds without storing a `use_one_pc` lock, the
+    /// speculative increment is rolled back on drop.
+    pub fn with_lock_one_pc<T>(
+        &self,
+        may_be_one_pc: bool,
+        f: impl FnOnce(&mut Option<Lock>) -> T,
+    ) -> T {
         struct OnePcSyncGuard<'a> {
             handle: &'a KeyHandle,
             guard: parking_lot::MutexGuard<'a, Option<Lock>>,
-            was_one_pc: bool,
+            counted_one_pc: bool,
         }
         impl Drop for OnePcSyncGuard<'_> {
             fn drop(&mut self) {
                 let is_one_pc = self.guard.as_ref().is_some_and(|l| l.use_one_pc);
-                if self.was_one_pc != is_one_pc {
+                if self.counted_one_pc != is_one_pc {
                     // SAFETY: `table` is initialized before `KeyHandleGuard` is returned
                     // from `LockTable::lock_key` and never mutated while the handle is alive.
                     if let Some(table) = unsafe { &*self.handle.table.get() } {
@@ -102,10 +118,17 @@ impl KeyHandleGuard {
         }
         let guard = self.handle.lock_store.lock();
         let was_one_pc = guard.as_ref().is_some_and(|l| l.use_one_pc);
+        let mut counted_one_pc = was_one_pc;
+        if may_be_one_pc && !was_one_pc {
+            if let Some(table) = unsafe { &*self.handle.table.get() } {
+                table.adjust_one_pc_locks(true);
+                counted_one_pc = true;
+            }
+        }
         let mut sync_guard = OnePcSyncGuard {
             handle: &self.handle,
             guard,
-            was_one_pc,
+            counted_one_pc,
         };
         f(&mut sync_guard.guard)
     }

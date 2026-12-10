@@ -128,6 +128,16 @@ pub enum SyncPrewriteOnePcOutcome {
         snapshot_nanos: u64,
         process_nanos: u64,
     },
+    /// Post-proposal Raft/engine failure or undetermined outcome. The caller
+    /// MUST surface an error (never pre-proposal `Fallback` / `WOULD_BLOCK`)
+    /// so the client marks `ErrResultUndetermined` and never re-executes 1PC.
+    WriteError(String),
+    /// Guaranteed-uncommitted pre-apply Raft/region rejection (for example,
+    /// `EpochNotMatch`, `NotLeader`, `ServerIsBusy`, or `ProposalInMergingMode`).
+    /// Zero MVCC writes can commit on any replica, so the caller may safely
+    /// fall back (`WOULD_BLOCK`) to standard `client-go` retry/backoff without
+    /// triggering `ErrResultUndetermined`.
+    Fallback,
 }
 
 /// Immediate return status of [`TxnScheduler::try_prewrite_one_pc_async`].
@@ -853,11 +863,17 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             }
         }
         if !write_result.to_be_write.modifies.is_empty() {
-            if !self.try_write_in_memory_pessimistic_locks(
-                txn_ext.as_deref(),
-                &mut write_result.to_be_write,
-                &write_result.ctx,
-            ) {
+            if !write_result
+                .to_be_write
+                .modifies
+                .iter()
+                .all(|m| matches!(m, Modify::PessimisticLock(..)))
+                || !self.try_write_in_memory_pessimistic_locks(
+                    txn_ext.as_deref(),
+                    &mut write_result.to_be_write,
+                    &write_result.ctx,
+                )
+            {
                 return None;
             }
             engine.schedule_txn_extra(write_result.to_be_write.extra);
@@ -915,6 +931,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         expected_prev_commit_ts: Option<TimeStamp>,
         on_done: impl FnOnce(Option<SyncPrewriteOnePcOutcome>) + Send + 'static,
     ) -> SyncPrewriteOnePcStart {
+        // Optimistic 1PC prewrites must never skip constraint checks (parity
+        // with `From<PrewriteRequest>` in `commands/mod.rs`).
+        cmd.skip_constraint_check = false;
         if !cmd.try_one_pc
             || cmd.secondary_keys.is_some()
             || cmd.mutations.is_empty()
@@ -1160,10 +1179,16 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let write_size = to_be_write.size();
         let flow_controlled = self.inner.flow_controller.enabled();
         if flow_controlled {
-            if !self.inner.flow_controller.is_unlimited(region_id) {
+            if self.inner.flow_controller.should_drop(region_id)
+                || !self.inner.flow_controller.is_unlimited(region_id)
+            {
                 return SyncPrewriteOnePcStart::Fallback;
             }
-            let _ = self.inner.flow_controller.consume(region_id, write_size);
+            let delay = self.inner.flow_controller.consume(region_id, write_size);
+            if !delay.is_zero() {
+                self.inner.flow_controller.unconsume(region_id, write_size);
+                return SyncPrewriteOnePcStart::Fallback;
+            }
         }
 
         let use_async_apply = self.inner.enable_async_apply_prewrite
@@ -1175,6 +1200,38 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         };
         let async_write_begin = Instant::now();
         let mut stream = engine.async_write(&ctx, to_be_write, subscribed, None);
+        struct InflightWriteGuards<G, E: Engine, L: LockManager> {
+            lock_guards: Option<G>,
+            latch_guard: Option<OwnedSyncLatchGuard<E, L>>,
+            budget_guard: Option<OwnedSyncWriteBudgetGuard<E, L>>,
+        }
+        impl<G, E: Engine, L: LockManager> InflightWriteGuards<G, E, L> {
+            fn release_locks(&mut self) {
+                drop(self.lock_guards.take());
+            }
+            fn release_all(mut self) {
+                drop(self.lock_guards.take());
+                drop(self.latch_guard.take());
+                drop(self.budget_guard.take());
+            }
+        }
+        impl<G, E: Engine, L: LockManager> Drop for InflightWriteGuards<G, E, L> {
+            fn drop(&mut self) {
+                // Always drop in lock -> latch -> budget order if the future
+                // ends without an explicit `release_all` (e.g., runtime drop
+                // during shutdown). Never `mem::forget` latches or locks on a
+                // live store, as that would permanently deadlock `Latches` and
+                // `ConcurrencyManager`.
+                drop(self.lock_guards.take());
+                drop(self.latch_guard.take());
+                drop(self.budget_guard.take());
+            }
+        }
+        let mut guards = InflightWriteGuards {
+            lock_guards: Some(lock_guards),
+            latch_guard: Some(latch_guard),
+            budget_guard: Some(budget_guard),
+        };
         let sched = self.clone();
         let fut = async move {
             let mut replied = false;
@@ -1188,13 +1245,25 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                             let async_write_nanos =
                                 async_write_begin.saturating_elapsed().as_nanos() as u64;
                             if let Some(cb) = on_done.take() {
-                                cb(Some(SyncPrewriteOnePcOutcome::Committed {
-                                    one_pc_commit_ts,
-                                    stats: std::mem::take(&mut stat),
-                                    snapshot_nanos,
-                                    process_nanos,
-                                    async_write_nanos,
-                                }));
+                                let stats = std::mem::take(&mut stat);
+                                // Isolate callback panics so the future stays alive to await
+                                // `WriteEvent::Finished` and release `guards`.
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                    cb(Some(SyncPrewriteOnePcOutcome::Committed {
+                                        one_pc_commit_ts,
+                                        stats,
+                                        snapshot_nanos,
+                                        process_nanos,
+                                        async_write_nanos,
+                                    }));
+                                }))
+                                .is_err()
+                                {
+                                    error!(
+                                        "async 1pc prewrite Committed callback panicked";
+                                        "cid" => cid
+                                    );
+                                }
                             }
                         }
                     }
@@ -1203,7 +1272,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         Ok(()) => {
                             // Release memory locks before updating txn_status_cache & latches,
                             // matching `on_write_finished`.
-                            drop(lock_guards);
+                            guards.release_locks();
                             if !known_txn_status.is_empty() {
                                 let now = std::time::SystemTime::now();
                                 for (start_ts, commit_ts) in known_txn_status {
@@ -1234,8 +1303,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                             KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
                                 .get(TAG)
                                 .observe(rows as f64);
-                            drop(latch_guard);
-                            drop(budget_guard);
+                            guards.release_all();
                             if !replied {
                                 let async_write_nanos =
                                     async_write_begin.saturating_elapsed().as_nanos() as u64;
@@ -1252,32 +1320,38 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                             return;
                         }
                         Err(e) => {
-                            if Self::is_undetermined_error(&e) {
-                                mem::forget(lock_guards);
-                                mem::forget(latch_guard);
-                                mem::forget(budget_guard);
-                                if !tikv_util::thread_group::is_shutdown(!cfg!(test)) {
-                                    panic!(
-                                        "undetermined error in async 1pc prewrite: {:?} cid={} replied={}",
-                                        e, cid, replied
-                                    );
-                                }
-                                if !replied {
-                                    if let Some(cb) = on_done.take() {
-                                        cb(None);
-                                    }
-                                }
-                                return;
+                            // Always release memory locks, scheduler latches, and write budget
+                            // on `WriteEvent::Finished(Err(_))` (including `Error::Undetermined`
+                            // from region split/transfer/destroy or post-`Committed` errors).
+                            // Never leak latches/locks or panic into a `catch_unwind` wrapper.
+                            let definitely_uncommitted =
+                                !replied && Self::is_definitely_uncommitted_error(&e);
+                            if !definitely_uncommitted {
+                                warn!(
+                                    "undetermined or post-reply error in async 1pc prewrite";
+                                    "err" => ?e,
+                                    "cid" => cid,
+                                    "replied" => replied,
+                                );
                             }
-                            drop(lock_guards);
-                            if !replied && flow_controlled {
+                            if definitely_uncommitted && flow_controlled {
                                 sched.inner.flow_controller.unconsume(region_id, write_size);
                             }
-                            drop(latch_guard);
-                            drop(budget_guard);
+                            guards.release_all();
                             if !replied {
                                 if let Some(cb) = on_done.take() {
-                                    cb(None);
+                                    if definitely_uncommitted {
+                                        cb(Some(SyncPrewriteOnePcOutcome::Fallback));
+                                    } else {
+                                        // Potentially committed errors (e.g. StaleCommand /
+                                        // RegionNotFound / Undetermined) MUST NOT map to
+                                        // `Fallback` (`WOULD_BLOCK`) because Raft may already
+                                        // have replicated and committed this 1PC write.
+                                        cb(Some(SyncPrewriteOnePcOutcome::WriteError(format!(
+                                            "{:?}",
+                                            e
+                                        ))));
+                                    }
                                 }
                             }
                             return;
@@ -1285,19 +1359,21 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                     },
                 }
             }
-            // Undetermined outcome: never release latches or memory locks.
-            mem::forget(lock_guards);
-            mem::forget(latch_guard);
-            mem::forget(budget_guard);
-            if !tikv_util::thread_group::is_shutdown(!cfg!(test)) {
-                panic!(
-                    "response channel is unexpectedly dropped in async 1pc prewrite, cid {} replied={}",
-                    cid, replied
-                );
-            }
+            // Stream closed without `WriteEvent::Finished` (e.g., engine teardown).
+            // Release guards cleanly to avoid deadlocking latches/locks or pinning
+            // `SchedulerInner`.
+            warn!(
+                "response channel dropped without WriteEvent::Finished in async 1pc prewrite";
+                "cid" => cid,
+                "replied" => replied,
+            );
+            guards.release_all();
             if !replied {
                 if let Some(cb) = on_done.take() {
-                    cb(None);
+                    cb(Some(SyncPrewriteOnePcOutcome::WriteError(format!(
+                        "response channel dropped in async 1pc prewrite, cid {}",
+                        cid
+                    ))));
                 }
             }
         };
@@ -2002,6 +2078,46 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             true
         } else {
             false
+        }
+    }
+
+    /// Returns `true` iff `raftstore` guarantees that zero MVCC writes from this
+    /// proposal can ever commit on any replica (`EmptyRequest`, pre-propose
+    /// rejections such as `NotLeader` / `ServerIsBusy` / `ProposalInMergingMode`,
+    /// or `EpochNotMatch` which is either pre-propose or deterministically
+    /// rejected across all replicas before applying).
+    ///
+    /// Explicitly excludes `Undetermined`, `StaleCommand`, `RegionNotFound`,
+    /// and any unrecognized error, which may fire after a Raft entry has been
+    /// proposed/replicated and therefore must surface `ErrResultUndetermined`.
+    fn is_definitely_uncommitted_error(e: &tikv_kv::Error) -> bool {
+        match &*(e.0) {
+            tikv_kv::ErrorInner::EmptyRequest => true,
+            tikv_kv::ErrorInner::Request(err) => {
+                err.undetermined_result.is_none()
+                    && !err.has_stale_command()
+                    && !err.has_region_not_found()
+                    && (err.has_not_leader()
+                        || err.has_epoch_not_match()
+                        || err.has_server_is_busy()
+                        || err.has_proposal_in_merging_mode()
+                        || err.has_store_not_match()
+                        || err.has_mismatch_peer_id()
+                        || err.has_key_not_in_region()
+                        || err.has_raft_entry_too_large()
+                        || err.has_region_not_initialized()
+                        || err.has_read_index_not_ready()
+                        || err.has_data_is_not_ready()
+                        || err.has_max_timestamp_not_synced()
+                        || err.has_flashback_in_progress()
+                        || err.has_flashback_not_prepared()
+                        || err.has_disk_full()
+                        || err.has_bucket_version_not_match()
+                        || err.has_recovery_in_progress()
+                        || err.has_incompatible_request()
+                        || err.has_is_witness())
+            }
+            _ => false,
         }
     }
 
@@ -3782,5 +3898,271 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(scheduler.inner.memory_quota.in_use(), 0);
+    }
+
+    #[test]
+    fn test_sync_prewrite_one_pc_undetermined_and_committed_panic_release_guards() {
+        #[derive(Clone)]
+        struct SyncOnePcTestEngine {
+            inner: RocksEngine,
+            events: Arc<std::sync::Mutex<Vec<WriteEvent>>>,
+        }
+
+        impl Engine for SyncOnePcTestEngine {
+            type Snap = <RocksEngine as Engine>::Snap;
+            type Local = <RocksEngine as Engine>::Local;
+
+            fn kv_engine(&self) -> Option<Self::Local> {
+                self.inner.kv_engine()
+            }
+
+            fn modify_on_kv_engine(
+                &self,
+                region_modifies: HashMap<u64, Vec<Modify>>,
+            ) -> EngineResult<()> {
+                self.inner.modify_on_kv_engine(region_modifies)
+            }
+
+            type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
+
+            fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+                self.inner.async_snapshot(ctx)
+            }
+
+            fn try_snapshot_sync(
+                &mut self,
+                ctx: &SnapContext<'_>,
+            ) -> Option<EngineResult<Self::Snap>> {
+                Some(self.inner.snapshot(SnapContext {
+                    pb_ctx: ctx.pb_ctx,
+                    ..Default::default()
+                }))
+            }
+
+            type IMSnap = <RocksEngine as Engine>::IMSnap;
+            type IMSnapshotRes = <RocksEngine as Engine>::IMSnapshotRes;
+
+            fn async_in_memory_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::IMSnapshotRes {
+                self.inner.async_in_memory_snapshot(ctx)
+            }
+
+            type WriteRes = std::pin::Pin<Box<dyn futures::Stream<Item = WriteEvent> + Send>>;
+
+            fn async_write(
+                &self,
+                _ctx: &Context,
+                _batch: WriteData,
+                _subscribed: u8,
+                mut on_applied: Option<tikv_kv::OnAppliedCb>,
+            ) -> Self::WriteRes {
+                let mut evs: std::collections::VecDeque<WriteEvent> =
+                    std::mem::take(&mut *self.events.lock().unwrap()).into();
+                Box::pin(futures::stream::poll_fn(move |_| match evs.pop_front() {
+                    Some(WriteEvent::Finished(mut res)) => {
+                        if let Some(cb) = on_applied.take() {
+                            cb(&mut res);
+                        }
+                        std::task::Poll::Ready(Some(WriteEvent::Finished(res)))
+                    }
+                    Some(ev) => std::task::Poll::Ready(Some(ev)),
+                    None => std::task::Poll::Ready(None),
+                }))
+            }
+        }
+
+        let base_engine = TestEngineBuilder::new().build().unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = SyncOnePcTestEngine {
+            inner: base_engine,
+            events: events.clone(),
+        };
+        let cm = ConcurrencyManager::new_for_test(1.into());
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 << 20),
+            enable_async_apply_prewrite: true,
+            ..Default::default()
+        };
+        let resource_manager = Arc::new(ResourceGroupManager::default());
+        let controller = resource_manager.derive_controller("test".into(), false);
+        let scheduler = TxnScheduler::new(
+            engine.clone(),
+            MockLockManager::new(),
+            cm.clone(),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+            Some(controller),
+            Some(resource_manager),
+            Arc::new(TxnStatusCache::new_for_test()),
+        );
+
+        let make_prewrite_cmd = |raw_key: &[u8], start_ts: u64| {
+            let mut ctx = Context::default();
+            ctx.set_region_id(1);
+            let typed = commands::Prewrite::new(
+                vec![Mutation::make_put(Key::from_raw(raw_key), b"v".to_vec())],
+                raw_key.to_vec(),
+                start_ts.into(),
+                3000,
+                false,
+                1,
+                (start_ts + 1).into(),
+                (start_ts + 100).into(),
+                None,
+                true,
+                kvrpcpb::AssertionLevel::Off,
+                ctx,
+            );
+            let commands::Command::Prewrite(cmd) = typed.cmd else {
+                unreachable!()
+            };
+            cmd
+        };
+
+        // Case 1 (R-01): WriteEvent::Finished(Err(Undetermined)) MUST surface
+        // WriteError (never panic or leak latches/locks/budget).
+        *events.lock().unwrap() = vec![WriteEvent::Finished(Err(tikv_kv::Error::from(
+            tikv_kv::ErrorInner::Undetermined("simulated region split".to_owned()),
+        )))];
+        let outcome = Arc::new(std::sync::Mutex::new(None));
+        let outcome_cb = outcome.clone();
+        let start = scheduler.try_prewrite_one_pc_async(
+            &mut engine,
+            make_prewrite_cmd(b"k_undet", 10),
+            None,
+            move |o| {
+                *outcome_cb.lock().unwrap() = Some(o);
+            },
+        );
+        match start {
+            SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+            _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+        }
+        assert!(matches!(
+            outcome.lock().unwrap().take(),
+            Some(Some(SyncPrewriteOnePcOutcome::WriteError(_)))
+        ));
+        assert!(!cm.has_one_pc_locks(), "R-01: 1PC lock guard leaked");
+        assert_eq!(
+            scheduler.inner.running_write_bytes.load(Ordering::SeqCst),
+            0,
+            "R-01: write budget leaked"
+        );
+        let key = Key::from_raw(b"k_undet");
+        let mut lock = Lock::new(std::slice::from_ref(&key));
+        let cid = scheduler.inner.gen_id();
+        assert!(
+            scheduler.inner.latches.try_acquire_sync(&mut lock, cid),
+            "R-01: latch leaked after Undetermined"
+        );
+        scheduler.release_latches(lock, cid, None);
+
+        // Case 2 (R-02): Panic inside `on_done` on `WriteEvent::Committed`
+        // MUST be caught so `fut` awaits `WriteEvent::Finished(Ok(()))` and
+        // releases all guards cleanly.
+        *events.lock().unwrap() = vec![WriteEvent::Committed, WriteEvent::Finished(Ok(()))];
+        let start = scheduler.try_prewrite_one_pc_async(
+            &mut engine,
+            make_prewrite_cmd(b"k_cb_panic", 20),
+            None,
+            move |_| {
+                panic!("simulated Committed callback panic");
+            },
+        );
+        match start {
+            SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+            _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+        }
+        assert!(
+            !cm.has_one_pc_locks(),
+            "R-02: 1PC lock guard leaked after Committed callback panic"
+        );
+        assert_eq!(
+            scheduler.inner.running_write_bytes.load(Ordering::SeqCst),
+            0,
+            "R-02: write budget leaked after Committed callback panic"
+        );
+        let key2 = Key::from_raw(b"k_cb_panic");
+        let mut lock2 = Lock::new(std::slice::from_ref(&key2));
+        let cid2 = scheduler.inner.gen_id();
+        assert!(
+            scheduler.inner.latches.try_acquire_sync(&mut lock2, cid2),
+            "R-02: latch leaked after Committed callback panic"
+        );
+        scheduler.release_latches(lock2, cid2, None);
+
+        // Case 3 (C-01): Guaranteed-uncommitted RegionErrors (`EpochNotMatch`,
+        // `NotLeader`, `ServerIsBusy`) MUST map to `SyncPrewriteOnePcOutcome::Fallback`
+        // (and release all guards).
+        let mut epoch_err = kvproto::errorpb::Error::default();
+        epoch_err.mut_epoch_not_match();
+        *events.lock().unwrap() = vec![WriteEvent::Finished(Err(tikv_kv::Error::from(
+            tikv_kv::ErrorInner::Request(epoch_err),
+        )))];
+        let outcome_epoch = Arc::new(std::sync::Mutex::new(None));
+        let outcome_epoch_cb = outcome_epoch.clone();
+        let start = scheduler.try_prewrite_one_pc_async(
+            &mut engine,
+            make_prewrite_cmd(b"k_epoch", 30),
+            None,
+            move |o| {
+                *outcome_epoch_cb.lock().unwrap() = Some(o);
+            },
+        );
+        match start {
+            SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+            _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+        }
+        assert!(matches!(
+            outcome_epoch.lock().unwrap().take(),
+            Some(Some(SyncPrewriteOnePcOutcome::Fallback))
+        ));
+        assert!(
+            !cm.has_one_pc_locks(),
+            "C-01: 1PC lock guard leaked on EpochNotMatch"
+        );
+
+        // Case 4 (C-01): Potentially committed RegionErrors (`StaleCommand`,
+        // `RegionNotFound`) MUST remain `SyncPrewriteOnePcOutcome::WriteError`.
+        let mut stale_err = kvproto::errorpb::Error::default();
+        stale_err.mut_stale_command();
+        *events.lock().unwrap() = vec![WriteEvent::Finished(Err(tikv_kv::Error::from(
+            tikv_kv::ErrorInner::Request(stale_err),
+        )))];
+        let outcome_stale = Arc::new(std::sync::Mutex::new(None));
+        let outcome_stale_cb = outcome_stale.clone();
+        let start = scheduler.try_prewrite_one_pc_async(
+            &mut engine,
+            make_prewrite_cmd(b"k_stale", 40),
+            None,
+            move |o| {
+                *outcome_stale_cb.lock().unwrap() = Some(o);
+            },
+        );
+        match start {
+            SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+            _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+        }
+        assert!(matches!(
+            outcome_stale.lock().unwrap().take(),
+            Some(Some(SyncPrewriteOnePcOutcome::WriteError(_)))
+        ));
+        assert!(
+            !cm.has_one_pc_locks(),
+            "C-01: 1PC lock guard leaked on StaleCommand"
+        );
     }
 }

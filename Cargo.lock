@@ -6018,6 +6018,7 @@ dependencies = [
  "engine_traits",
  "file_system",
  "kvproto",
+ "libc 0.2.186",
  "raft",
  "raft-engine",
  "slog",

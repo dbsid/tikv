@@ -18,7 +18,8 @@
 //! half-close and network   blackholes within seconds.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    convert::TryFrom,
     io::{self, BufReader, Read, Write},
     net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs},
     sync::{
@@ -127,48 +128,67 @@ fn configure_tcp_keepalive(stream: &TcpStream, enable_user_timeout: bool) {
     let _ = (stream, enable_user_timeout);
 }
 
-fn split_host_port(addr: &str) -> Option<&str> {
-    if let Some(rest) = addr.strip_prefix('[') {
+fn split_host_port(addr: &str) -> Option<(&str, u16)> {
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
         let port = after.strip_prefix(':')?;
         if host.is_empty() || port.is_empty() {
             return None;
         }
-        Some(host)
+        (host, port)
     } else {
         let (host, port) = addr.rsplit_once(':')?;
         if host.is_empty() || port.is_empty() || host.contains(':') {
             return None;
         }
-        Some(host)
+        (host, port)
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
     }
+    Some((host, port))
 }
 
 /// Validates that `status_addr` is routable and shares the same host/interface
-/// as `peer_addr`, rejecting unspecified addresses (`0.0.0.0`, `::`, `::0`,
-/// etc.), mismatched management NICs, and loopback `status_addr` when
-/// `peer_addr` is non-loopback.
+/// as `peer_addr` on a distinct non-zero port, rejecting unspecified addresses
+/// (`0.0.0.0`, `::`, `::0`, etc.), mismatched management NICs, and loopback
+/// `status_addr` when `peer_addr` is non-loopback.
 pub fn is_valid_status_addr_for_peer(status_addr: &str, peer_addr: &str) -> bool {
-    let (Some(status_host), Some(peer_host)) =
+    let (Some((status_host, status_port)), Some((peer_host, peer_port))) =
         (split_host_port(status_addr), split_host_port(peer_addr))
     else {
         return false;
     };
-    if let Ok(ip) = status_host.parse::<IpAddr>() {
-        if ip.is_unspecified() {
-            return false;
-        }
-        if ip.is_loopback() {
-            let peer_loopback = peer_host.eq_ignore_ascii_case("localhost")
-                || peer_host
-                    .parse::<IpAddr>()
-                    .is_ok_and(|pip| pip.is_loopback());
-            if !peer_loopback {
+    if status_port == peer_port {
+        return false;
+    }
+    match (status_host.parse::<IpAddr>(), peer_host.parse::<IpAddr>()) {
+        (Ok(status_ip), Ok(peer_ip)) => {
+            if status_ip.is_unspecified() {
                 return false;
             }
+            if status_ip.is_loopback() && peer_ip.is_loopback() {
+                return true;
+            }
+            status_ip == peer_ip
         }
+        (Ok(status_ip), Err(_)) => {
+            !status_ip.is_unspecified()
+                && status_ip.is_loopback()
+                && peer_host.eq_ignore_ascii_case("localhost")
+        }
+        (Err(_), Ok(peer_ip)) => {
+            status_host.eq_ignore_ascii_case("localhost") && peer_ip.is_loopback()
+        }
+        (Err(_), Err(_)) => status_host.eq_ignore_ascii_case(peer_host),
     }
-    status_host.eq_ignore_ascii_case(peer_host)
+}
+
+pub fn clear_fallback_cache() {
+    if let Some(cache) = FALLBACK_CACHE.get() {
+        cache.lock().unwrap().clear();
+    }
 }
 
 pub fn is_fallback_cached(store_id: u64, status_addr: &str) -> bool {
@@ -236,9 +256,34 @@ fn header_contains_token(
 pub struct FastRaftGate {
     shutdown: AtomicBool,
     paused: AtomicBool,
+    in_flight_upgrades: AtomicUsize,
+    active_async_streams: AtomicUsize,
     next_stream_id: AtomicU64,
     active_streams: Mutex<HashMap<u64, TcpStream>>,
     rx_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    notify: tokio::sync::Notify,
+}
+
+struct UpgradeGuard<'a> {
+    gate: &'a FastRaftGate,
+}
+
+impl Drop for UpgradeGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.in_flight_upgrades.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct AsyncStreamGuard<'a> {
+    gate: &'a FastRaftGate,
+}
+
+impl Drop for AsyncStreamGuard<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .active_async_streams
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Default for FastRaftGate {
@@ -252,20 +297,41 @@ impl FastRaftGate {
         Self {
             shutdown: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            in_flight_upgrades: AtomicUsize::new(0),
+            active_async_streams: AtomicUsize::new(0),
             next_stream_id: AtomicU64::new(1),
             active_streams: Mutex::new(HashMap::new()),
             rx_threads: Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
         }
     }
 
     #[inline]
     pub fn is_stopped_or_paused(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::SeqCst) || self.paused.load(Ordering::SeqCst)
     }
 
     #[inline]
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    fn try_enter_upgrade(&self) -> Option<UpgradeGuard<'_>> {
+        self.in_flight_upgrades.fetch_add(1, Ordering::SeqCst);
+        let guard = UpgradeGuard { gate: self };
+        if self.is_stopped_or_paused() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn try_enter_async_stream(&self) -> Option<AsyncStreamGuard<'_>> {
+        self.active_async_streams.fetch_add(1, Ordering::SeqCst);
+        let guard = AsyncStreamGuard { gate: self };
+        if self.is_stopped_or_paused() {
+            return None;
+        }
+        Some(guard)
     }
 
     fn kick_active_streams(&self) {
@@ -281,12 +347,29 @@ impl FastRaftGate {
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         if paused {
+            self.notify.notify_waiters();
             self.kick_active_streams();
         }
     }
 
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        self.kick_active_streams();
+        // Wait briefly for any concurrent upgrade handler to finish spawning
+        // and tracking its RX thread (or registering an async fallback stream)
+        // before draining `rx_threads` and `active_async_streams` (`C-08`).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut spins = 0u32;
+        while self.in_flight_upgrades.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            if spins < 64 {
+                spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.notify.notify_waiters();
         self.kick_active_streams();
         let handles: Vec<thread::JoinHandle<()>> = {
             let mut guard = self.rx_threads.lock().unwrap();
@@ -294,6 +377,15 @@ impl FastRaftGate {
         };
         for h in handles {
             let _ = h.join();
+        }
+        let mut async_spins = 0u32;
+        while self.active_async_streams.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            if async_spins < 64 {
+                async_spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -316,11 +408,6 @@ impl FastRaftGate {
     fn track_thread(&self, handle: thread::JoinHandle<()>) {
         let mut guard = self.rx_threads.lock().unwrap();
         guard.retain(|h| !h.is_finished());
-        if self.shutdown.load(Ordering::Acquire) {
-            drop(guard);
-            let _ = handle.join();
-            return;
-        }
         guard.push(handle);
     }
 }
@@ -535,10 +622,10 @@ where
             }
         };
 
-        if gate.is_stopped_or_paused() {
+        let Some(_upgrade_guard) = gate.try_enter_upgrade() else {
             drop(rx_guard);
             return;
-        }
+        };
 
         info!(
             "fast_raft stream established";
@@ -579,8 +666,17 @@ where
                 }
             }
             Err(upgraded) => {
+                // Enter `active_async_streams` BEFORE dropping `_upgrade_guard`
+                // so `FastRaftGate::stop()` tracks async fallback streams
+                // seamlessly without a gap (`C-08`).
+                let Some(_async_guard) = gate.try_enter_async_stream() else {
+                    drop(rx_guard);
+                    return;
+                };
+                drop(_upgrade_guard);
                 let _rx_guard = rx_guard;
-                serve_async_stream(upgraded, source_store_id, router, cfg, gate).await;
+                serve_async_stream(upgraded, source_store_id, router, cfg, Arc::clone(&gate))
+                    .await;
             }
         }
     });
@@ -649,6 +745,12 @@ fn read_exact_retry<R: Read>(
     while !buf.is_empty() {
         if gate.is_stopped_or_paused() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fast_raft rx deadline exceeded",
+            ));
         }
         match reader.read(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
@@ -809,6 +911,9 @@ fn serve_blocking_stream<R: RaftExtension>(
             warn!("fast_raft rx decode error"; "source_store_id" => ?source_store_id, "err" => ?e);
             break;
         }
+        if gate.is_stopped_or_paused() {
+            break;
+        }
         if !dispatch_batch(
             cfg.store_id,
             &router,
@@ -830,23 +935,46 @@ async fn read_exact_async_retry<S: AsyncRead + Unpin>(
 ) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
+        let notified = gate.notify.notified();
+        tokio::pin!(notified);
+        // Register waiter BEFORE reading `is_stopped_or_paused()` so a
+        // concurrent `notify_waiters()` cannot be missed.
+        notified.as_mut().enable();
         if gate.is_stopped_or_paused() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown"));
         }
-        match tokio::time::timeout(RECV_READ_TIMEOUT, reader.read(&mut buf[filled..])).await {
-            Err(_) => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "fast_raft async rx deadline exceeded",
-                    ));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fast_raft async rx deadline exceeded",
+            ));
+        }
+        let step_timeout = RECV_READ_TIMEOUT.min(rem);
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if gate.is_stopped_or_paused() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown"));
                 }
-                continue;
             }
-            Ok(Ok(0)) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            Ok(Ok(n)) => filled += n,
-            Ok(Err(ref e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(e)) => return Err(e),
+            res = tokio::time::timeout(step_timeout, reader.read(&mut buf[filled..])) => {
+                match res {
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "fast_raft async rx deadline exceeded",
+                            ));
+                        }
+                        continue;
+                    }
+                    Ok(Ok(0)) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+                    Ok(Ok(n)) => filled += n,
+                    Ok(Err(ref e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(e)) => return Err(e),
+                }
+            }
         }
     }
     Ok(())
@@ -914,15 +1042,33 @@ async fn serve_async_stream<S, R>(
         }
         let frame_len = u32::from_le_bytes(hdr) as usize;
         if frame_len == 0 {
-            if let Err(e) =
-                tokio::time::timeout(RX_PONG_WRITE_TIMEOUT, write_half.write_all(&[0u8; 4])).await
-            {
-                if !gate.is_stopped_or_paused() {
-                    warn!("fast_raft async rx keepalive pong failed"; "source_store_id" => ?source_store_id, "err" => ?e);
-                }
+            let notified = gate.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if gate.is_stopped_or_paused() {
                 break;
             }
-            continue;
+            tokio::select! {
+                biased;
+                _ = &mut notified => break,
+                res = tokio::time::timeout(RX_PONG_WRITE_TIMEOUT, write_half.write_all(&[0u8; 4])) => {
+                    match res {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => {
+                            if !gate.is_stopped_or_paused() {
+                                warn!("fast_raft async rx keepalive pong failed"; "source_store_id" => ?source_store_id, "err" => ?e);
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            if !gate.is_stopped_or_paused() {
+                                warn!("fast_raft async rx keepalive pong timed out"; "source_store_id" => ?source_store_id, "err" => ?e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if frame_len > cfg.max_frame_len {
             warn!(
@@ -958,6 +1104,9 @@ async fn serve_async_stream<S, R>(
         }
         if let Err(e) = decode_res {
             warn!("fast_raft async rx decode error"; "source_store_id" => ?source_store_id, "err" => ?e);
+            break;
+        }
+        if gate.is_stopped_or_paused() {
             break;
         }
         if !dispatch_batch(
@@ -1000,12 +1149,14 @@ pub fn connect_fast_raft_stream(
     // the peer's status port finishes binding, bounded by the single cumulative
     // deadline.
     'outer: for attempt in 0..3 {
-        for sa in &sock_addrs {
+        for (idx, sa) in sock_addrs.iter().enumerate() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break 'outer;
             }
-            match TcpStream::connect_timeout(sa, rem) {
+            let remaining_addrs = (sock_addrs.len() - idx) as u32;
+            let per_addr = (rem / remaining_addrs).max(Duration::from_millis(100)).min(rem);
+            match TcpStream::connect_timeout(sa, per_addr) {
                 Ok(s) => {
                     stream = Some(s);
                     break 'outer;
@@ -1163,13 +1314,18 @@ pub fn connect_fast_raft_stream(
 
 #[inline]
 fn estimate_message_size(msg: &RaftMessage) -> usize {
-    let mut msg_size = msg.start_key.len()
+    let inner = msg.get_message();
+    let mut msg_size = 64
+        + msg.start_key.len()
         + msg.end_key.len()
-        + msg.get_message().context.len()
+        + inner.context.len()
         + msg.extra_ctx.len()
-        + 11 * msg.get_message().get_entries().len();
-    for entry in msg.get_message().get_entries() {
-        msg_size += entry.data.len();
+        + 16 * inner.get_entries().len();
+    for entry in inner.get_entries() {
+        msg_size += entry.data.len() + entry.context.len();
+    }
+    if inner.has_snapshot() {
+        msg_size += inner.get_snapshot().data.len() + 128;
     }
     msg_size
 }
@@ -1257,7 +1413,6 @@ enum FlushOutcome {
     Empty,
     Sent { has_more: bool },
     WouldBlock,
-    FrameTooLarge,
     Failed,
 }
 
@@ -1401,7 +1556,10 @@ fn run_fast_tx_dispatcher(state: Arc<FastTxDispatcherState>) {
         }
         state.parked.store(true, Ordering::SeqCst);
         std::sync::atomic::fence(Ordering::SeqCst);
-        if state.ready_mask.load(Ordering::Acquire) != 0 || state.stop.load(Ordering::Acquire) {
+        if state.ready_mask.load(Ordering::Acquire) != 0
+            || state.stop.load(Ordering::Acquire)
+            || state.slots_ver.load(Ordering::Acquire) != cached_ver
+        {
             state.parked.store(false, Ordering::Relaxed);
             continue;
         }
@@ -1424,14 +1582,26 @@ impl FastTxDispatcher {
     }
 
     fn unregister(&self, slot: usize) {
-        let mut guard = self.state.slots.write().unwrap();
-        if let Some(entry) = guard.get_mut(slot) {
-            *entry = None;
+        {
+            let mut guard = self.state.slots.write().unwrap();
+            if let Some(entry) = guard.get_mut(slot) {
+                *entry = None;
+            }
+            // Clear `ready_mask` and bump `slots_ver` while still holding
+            // `slots.write()` so a concurrent `register()` reusing `slot`
+            // cannot have its ready bit clobbered.
+            self.state.slots_ver.fetch_add(1, Ordering::Release);
+            self.state
+                .ready_mask
+                .fetch_and(!(1u64 << slot), Ordering::AcqRel);
         }
-        self.state.slots_ver.fetch_add(1, Ordering::Release);
-        self.state
-            .ready_mask
-            .fetch_and(!(1u64 << slot), Ordering::AcqRel);
+        // Unpark the dispatcher thread immediately so `cached_slots` drops the
+        // unregistered `Arc<FastTxHandle>` and closes its socket without
+        // waiting for `DISPATCH_IDLE_PARK`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.state.parked.swap(false, Ordering::AcqRel) {
+            self.thread.unpark();
+        }
     }
 
     #[inline]
@@ -1555,6 +1725,7 @@ struct FastTxInner<R> {
     wire_buf: Vec<u8>,
     batch_msgs: BatchRaftMessage,
     batch: Vec<(RaftMessage, Instant)>,
+    split_pending: VecDeque<(RaftMessage, Instant)>,
     overflowing: Option<(RaftMessage, Instant)>,
     cfg: Config,
     cfg_tracker: Tracker<Config>,
@@ -1580,7 +1751,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
 
     #[inline]
     fn has_overflow(&self) -> bool {
-        self.overflowing.is_some()
+        self.overflowing.is_some() || !self.split_pending.is_empty()
     }
 
     #[inline]
@@ -1741,38 +1912,47 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
 
         let effective_max_send =
             (self.cfg.max_grpc_send_msg_len.max(1) as usize).min(self.peer_max_frame_len);
+        let max_batch = self.cfg.raft_msg_max_batch_size.max(1);
         let mut batch_size = 0usize;
-        if let Some(m) = self.overflowing.take() {
-            batch_size += estimate_message_size(&m.0);
-            self.batch.push(m);
-        }
-
         let mut full = false;
-        while self.batch.len() < self.cfg.raft_msg_max_batch_size {
-            let Some(msg_with_time) = queue.try_pop() else {
+
+        // Drain split_pending first (in exact FIFO order), then overflowing, then queue.
+        while self.batch.len() < max_batch {
+            let next_msg = if let Some(m) = self.split_pending.pop_front() {
+                (m, true)
+            } else if let Some(m) = self.overflowing.take() {
+                (m, false)
+            } else if let Some(raw) = queue.try_pop() {
+                let Some(m) = filter_snapshot_msg(
+                    raw,
+                    &self.router,
+                    &self.snap_scheduler,
+                    &self.peer_addr,
+                ) else {
+                    continue;
+                };
+                (m, false)
+            } else {
                 break;
             };
-            let Some(msg_with_time) = filter_snapshot_msg(
-                msg_with_time,
-                &self.router,
-                &self.snap_scheduler,
-                &self.peer_addr,
-            ) else {
-                continue;
-            };
+            let (msg_with_time, from_split) = next_msg;
             let msg_size = estimate_message_size(&msg_with_time.0);
             if batch_size > 0
                 && (batch_size + msg_size + self.cfg.raft_client_grpc_send_msg_buffer
                     >= effective_max_send)
             {
-                self.overflowing = Some(msg_with_time);
+                if from_split {
+                    self.split_pending.push_front(msg_with_time);
+                } else {
+                    self.overflowing = Some(msg_with_time);
+                }
                 full = true;
                 break;
             }
             batch_size += msg_size;
             self.batch.push(msg_with_time);
         }
-        if self.batch.len() >= self.cfg.raft_msg_max_batch_size {
+        if self.batch.len() >= max_batch {
             full = true;
         }
 
@@ -1799,31 +1979,56 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             .as_nanos() as u64;
         self.batch_msgs.last_observed_time = now;
 
-        self.wire_buf.clear();
-        self.wire_buf.extend_from_slice(&[0u8; 4]);
-        if let Err(e) = self.batch_msgs.write_to_vec(&mut self.wire_buf) {
-            warn!("fast_raft tx encode failed"; "store_id" => self.store_id, "err" => ?e);
-            self.failed = true;
-            return FlushOutcome::Failed;
-        }
-        let payload_len = self.wire_buf.len() - 4;
-        if payload_len > self.peer_max_frame_len || u32::try_from(payload_len).is_err() {
+        loop {
+            self.wire_buf.clear();
+            self.wire_buf.extend_from_slice(&[0u8; 4]);
+            if let Err(e) = self.batch_msgs.write_to_vec(&mut self.wire_buf) {
+                warn!("fast_raft tx encode failed"; "store_id" => self.store_id, "err" => ?e);
+                self.failed = true;
+                return FlushOutcome::Failed;
+            }
+            let payload_len = self.wire_buf.len() - 4;
+            if payload_len <= self.peer_max_frame_len && u32::try_from(payload_len).is_ok() {
+                break;
+            }
+            // If multiple messages were batched and exceeded the peer frame
+            // limit (e.g. due to unestimated context/snapshot fields), split
+            // the batch in half while preserving exact FIFO order.
+            if self.batch_msgs.msgs.len() > 1 {
+                let mut all_msgs = self.batch_msgs.take_msgs().into_vec();
+                let split_at = all_msgs.len() / 2;
+                let tail = all_msgs.split_off(split_at);
+                let split_ts = Instant::now();
+                for msg in tail.into_iter().rev() {
+                    self.split_pending.push_front((msg, split_ts));
+                }
+                self.batch_msgs.set_msgs(all_msgs.into());
+                continue;
+            }
+            // Single message exceeds peer_max_frame_len. Never re-push into
+            // the multi-producer lock-free `Queue` (which would reorder against
+            // concurrent producers). Instead, shut down this stream, drop local
+            // buffered messages, record gRPC fallback for this peer so `start()`
+            // does not reconnect Fast-Raft in a livelock, and return `Failed`
+            // so `raft_client` reports unreachable and switches to gRPC.
             warn!(
-                "fast_raft tx frame exceeds peer limit, falling back to gRPC";
+                "fast_raft tx single-message frame exceeds peer limit; caching gRPC fallback";
                 "store_id" => self.store_id,
                 "len" => payload_len,
                 "peer_max_frame_len" => self.peer_max_frame_len,
             );
-            // Re-enqueue any messages we can so gRPC fallback delivers them immediately.
-            for msg in self.batch_msgs.take_msgs().into_iter() {
-                let _ = queue.push((msg, Instant::now()));
-            }
+            let _ = self.stream.shutdown(Shutdown::Both);
+            record_fallback_cache(self.store_id, &self.status_addr);
+            self.batch_msgs.clear();
+            self.split_pending.clear();
+            self.overflowing = None;
             self.wire_buf.clear();
             self.maybe_shrink_tx_bufs();
-            self.fallback_to_grpc = true;
             self.failed = true;
-            return FlushOutcome::FrameTooLarge;
+            self.fallback_to_grpc = false;
+            return FlushOutcome::Failed;
         }
+        let payload_len = self.wire_buf.len() - 4;
         let frame_len = payload_len as u32;
         self.wire_buf[..4].copy_from_slice(&frame_len.to_le_bytes());
 
@@ -1868,7 +2073,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             self.cfg = new_cfg.clone();
         }
         FlushOutcome::Sent {
-            has_more: self.overflowing.is_some() || !queue.is_empty(),
+            has_more: self.has_overflow() || !queue.is_empty(),
         }
     }
 
@@ -1922,6 +2127,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
 
 struct FastTxHandle<R> {
     inner: Mutex<FastTxInner<R>>,
+    shutdown_sock: Option<TcpStream>,
     dirty: AtomicBool,
     failed: AtomicBool,
     queue: Arc<Queue>,
@@ -1980,7 +2186,7 @@ impl<R: RaftExtension + 'static> FastTxHandle<R> {
                         need_blocking_wake = true;
                         break;
                     }
-                    FlushOutcome::FrameTooLarge | FlushOutcome::Failed => {
+                    FlushOutcome::Failed => {
                         self.failed.store(true, Ordering::Release);
                         need_blocking_wake = true;
                         break;
@@ -2037,6 +2243,14 @@ impl<R: RaftExtension + 'static> FastTxFlusher for FastTxHandle<R> {
             }
         }
         true
+    }
+
+    fn shutdown_stream(&self) {
+        self.failed.store(true, Ordering::Release);
+        if let Some(sock) = self.shutdown_sock.as_ref() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        self.queue.wake_fast_thread();
     }
 }
 
@@ -2139,8 +2353,9 @@ where
         let cfg_tracker: Tracker<Config> =
             Arc::clone(&cfg_track).tracker("fast-raft-sender".into());
         let cfg = cfg_track.value().clone();
-        let max_batch = cfg.raft_msg_max_batch_size;
+        let max_batch = cfg.raft_msg_max_batch_size.max(1);
         let now = Instant::now();
+        let shutdown_sock = stream.try_clone().ok();
 
         let handle = Arc::new(FastTxHandle {
             inner: Mutex::new(FastTxInner {
@@ -2150,6 +2365,7 @@ where
                 wire_buf: Vec::with_capacity(BUF_BASELINE_CAP),
                 batch_msgs: BatchRaftMessage::default(),
                 batch: Vec::with_capacity(max_batch),
+                split_pending: VecDeque::new(),
                 overflowing: None,
                 cfg,
                 cfg_tracker,
@@ -2166,6 +2382,7 @@ where
                 fallback_to_grpc: false,
                 failed: false,
             }),
+            shutdown_sock,
             dirty: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             queue: Arc::clone(&queue),
@@ -2180,112 +2397,115 @@ where
             Some(packed)
         });
 
-        queue.attach_fast_tx(thread::current(), handle.clone());
-        tikv_util::defer!({
-            queue.detach_fast_tx();
-            if let Some(packed) = registered_slot {
-                handle.dispatch_slot.store(-1, Ordering::Release);
-                if let Some(pool) = global_fast_tx_dispatcher_pool() {
-                    pool.unregister(store_id, packed);
-                }
-            }
-        });
-
         let mut fallback_to_grpc = false;
-        loop {
-            if queue.is_disconnected() || handle.failed.load(Ordering::Acquire) || tx.is_canceled()
-            {
-                break;
-            }
+        // Scope attachment & dispatcher registration strictly BEFORE `tx.send(...)`
+        // so a reconnecting TX thread or gRPC fallback consumer can never have
+        // its attachment clobbered or lose a wakeup.
+        {
+            let fast_gen = queue.attach_fast_tx(thread::current(), handle.clone());
+            tikv_util::defer!({
+                handle.shutdown_stream();
+                queue.detach_fast_tx(fast_gen);
+                if let Some(packed) = registered_slot {
+                    handle.dispatch_slot.store(-1, Ordering::Release);
+                    if let Some(pool) = global_fast_tx_dispatcher_pool() {
+                        pool.unregister(store_id, packed);
+                    }
+                }
+            });
 
-            let wait_for = {
-                let mut inner = match handle.inner.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        handle.failed.store(true, Ordering::Release);
-                        break;
-                    }
-                };
-                handle.dirty.store(false, Ordering::Release);
-                if inner.failed {
-                    fallback_to_grpc = inner.fallback_to_grpc;
-                    handle.failed.store(true, Ordering::Release);
-                    break;
-                }
-                if !inner.poll_peer_rx_nonblocking() {
-                    handle.failed.store(true, Ordering::Release);
-                    break;
-                }
-                if !inner.drain_pending_blocking() {
-                    handle.failed.store(true, Ordering::Release);
-                    break;
-                }
-                let mut broken = false;
-                loop {
-                    if queue.is_disconnected() || tx.is_canceled() {
-                        broken = true;
-                        break;
-                    }
-                    match inner.flush_one_batch_nonblocking(&queue) {
-                        FlushOutcome::Empty => break,
-                        FlushOutcome::Sent { has_more } => {
-                            if inner.last_ping_sent.saturating_elapsed() >= ACTIVE_PING_INTERVAL
-                                && !inner.send_keepalive_blocking()
-                            {
-                                handle.failed.store(true, Ordering::Release);
-                                broken = true;
-                                break;
-                            }
-                            if !has_more {
-                                break;
-                            }
-                        }
-                        FlushOutcome::WouldBlock => {
-                            if !inner.drain_pending_blocking() {
-                                handle.failed.store(true, Ordering::Release);
-                                broken = true;
-                                break;
-                            }
-                        }
-                        FlushOutcome::FrameTooLarge => {
-                            fallback_to_grpc = true;
-                            handle.failed.store(true, Ordering::Release);
-                            broken = true;
-                            break;
-                        }
-                        FlushOutcome::Failed => {
-                            handle.failed.store(true, Ordering::Release);
-                            broken = true;
-                            break;
-                        }
-                    }
-                }
-                if broken || queue.is_disconnected() || tx.is_canceled() {
-                    break;
-                }
-                let elapsed = inner.last_activity.saturating_elapsed();
-                let ping_elapsed = inner.last_ping_sent.saturating_elapsed();
-                if elapsed >= IDLE_HEARTBEAT_INTERVAL || ping_elapsed >= ACTIVE_PING_INTERVAL {
-                    if !inner.send_keepalive_blocking() {
-                        handle.failed.store(true, Ordering::Release);
-                        break;
-                    }
-                    IDLE_HEARTBEAT_INTERVAL
-                } else {
-                    (IDLE_HEARTBEAT_INTERVAL - elapsed).min(ACTIVE_PING_INTERVAL - ping_elapsed)
-                }
-            };
-
-            queue.park_fast_thread(wait_for, || {
-                handle.dirty.load(Ordering::Acquire)
+            loop {
+                if queue.is_disconnected()
                     || handle.failed.load(Ordering::Acquire)
                     || tx.is_canceled()
-            });
-        }
+                {
+                    break;
+                }
 
-        if let Ok(inner) = handle.inner.lock() {
-            if inner.fallback_to_grpc {
-                fallback_to_grpc = true;
+                let wait_for = {
+                    let mut inner = match handle.inner.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            handle.failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    };
+                    handle.dirty.store(false, Ordering::Release);
+                    if inner.failed {
+                        fallback_to_grpc = inner.fallback_to_grpc;
+                        handle.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    if !inner.poll_peer_rx_nonblocking() {
+                        handle.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    if !inner.drain_pending_blocking() {
+                        handle.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    let mut broken = false;
+                    loop {
+                        if queue.is_disconnected() || tx.is_canceled() {
+                            broken = true;
+                            break;
+                        }
+                        match inner.flush_one_batch_nonblocking(&queue) {
+                            FlushOutcome::Empty => break,
+                            FlushOutcome::Sent { has_more } => {
+                                if inner.last_ping_sent.saturating_elapsed() >= ACTIVE_PING_INTERVAL
+                                    && !inner.send_keepalive_blocking()
+                                {
+                                    handle.failed.store(true, Ordering::Release);
+                                    broken = true;
+                                    break;
+                                }
+                                if !has_more {
+                                    break;
+                                }
+                            }
+                            FlushOutcome::WouldBlock => {
+                                if !inner.drain_pending_blocking() {
+                                    handle.failed.store(true, Ordering::Release);
+                                    broken = true;
+                                    break;
+                                }
+                            }
+                            FlushOutcome::Failed => {
+                                handle.failed.store(true, Ordering::Release);
+                                broken = true;
+                                break;
+                            }
+                        }
+                    }
+                    if broken || queue.is_disconnected() || tx.is_canceled() {
+                        break;
+                    }
+                    let elapsed = inner.last_activity.saturating_elapsed();
+                    let ping_elapsed = inner.last_ping_sent.saturating_elapsed();
+                    if elapsed >= IDLE_HEARTBEAT_INTERVAL || ping_elapsed >= ACTIVE_PING_INTERVAL {
+                        if !inner.send_keepalive_blocking() {
+                            handle.failed.store(true, Ordering::Release);
+                            break;
+                        }
+                        IDLE_HEARTBEAT_INTERVAL
+                    } else {
+                        (IDLE_HEARTBEAT_INTERVAL - elapsed)
+                            .min(ACTIVE_PING_INTERVAL - ping_elapsed)
+                    }
+                };
+
+                queue.park_fast_thread(wait_for, || {
+                    handle.dirty.load(Ordering::Acquire)
+                        || handle.failed.load(Ordering::Acquire)
+                        || tx.is_canceled()
+                });
+            }
+
+            if let Ok(inner) = handle.inner.lock() {
+                if inner.fallback_to_grpc {
+                    fallback_to_grpc = true;
+                }
             }
         }
         let _ = tx.send(if fallback_to_grpc {
@@ -2356,6 +2576,19 @@ mod tests {
             "10.0.0.5:20160"
         ));
         assert!(!is_valid_status_addr_for_peer("", "10.0.0.5:20160"));
+        // Port 0 and identical status/peer ports must be rejected.
+        assert!(!is_valid_status_addr_for_peer(
+            "10.0.0.1:0",
+            "10.0.0.1:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer(
+            "10.0.0.1:20160",
+            "10.0.0.1:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer(
+            "10.0.0.1:notaport",
+            "10.0.0.1:20160"
+        ));
     }
 
     #[test]
@@ -2550,5 +2783,356 @@ mod tests {
         pool.unregister(9002, p2);
         assert!(pool.routing.lock().unwrap().store_to_shard.is_empty());
         assert!(pool.routing.lock().unwrap().store_counts.is_empty());
+    }
+
+    #[test]
+    fn test_fast_raft_gen_checked_detach_and_waker_wakeup() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct NoopFlusher;
+        impl FastTxFlusher for NoopFlusher {
+            fn try_flush_inline(&self, _queue: &Queue) -> bool {
+                false
+            }
+            fn schedule_dispatch(&self) -> bool {
+                false
+            }
+            fn shutdown_stream(&self) {}
+        }
+
+        struct CountWaker(AtomicUsize);
+        impl futures::task::ArcWake for CountWaker {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let queue = Queue::with_capacity(16);
+        let f1: Arc<dyn FastTxFlusher> = Arc::new(NoopFlusher);
+        let f2: Arc<dyn FastTxFlusher> = Arc::new(NoopFlusher);
+        let gen1 = queue.attach_fast_tx(thread::current(), f1);
+        let gen2 = queue.attach_fast_tx(thread::current(), f2);
+        assert_ne!(gen1, gen2);
+        // Stale gen1 detach must NOT clobber gen2's attachment (F-03).
+        queue.detach_fast_tx(gen1);
+        assert!(queue.is_fast_active_for_test());
+
+        // Detaching active gen2 with a pending message must wake parked gRPC waker.
+        let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+        queue.set_waker_for_test(futures::task::waker_ref(&wakes).clone());
+        let msg = RaftMessage::default();
+        queue.push((msg, Instant::now())).unwrap();
+        queue.detach_fast_tx(gen2);
+        assert!(!queue.is_fast_active_for_test());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_fast_raft_slow_trickle_enforces_deadline() {
+        struct SlowTrickleReader {
+            step: Duration,
+        }
+        impl Read for SlowTrickleReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                thread::sleep(self.step);
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+
+        let gate = FastRaftGate::new();
+        let mut reader = SlowTrickleReader {
+            step: Duration::from_millis(25),
+        };
+        let mut out = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let err = read_exact_retry(&mut reader, &mut out, &gate, deadline).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn test_fast_raft_zero_batch_size_and_disconnect_shutdown() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let cluster_id = 99u64;
+        let router = CollectRouter::default();
+        let gate = Arc::new(FastRaftGate::new());
+        let cfg = FastRaftServerConfig::new(
+            cluster_id,
+            2,
+            Arc::new(DefaultGrpcMessageFilter::new(0.0)),
+            10 * 1024 * 1024,
+        );
+
+        let (addr, server_handle) = rt.block_on(async {
+            let mut incoming =
+                hyper::server::conn::AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            incoming.set_nodelay(true);
+            let addr = incoming.local_addr();
+            let r = router.clone();
+            let c = cfg.clone();
+            let g = gate.clone();
+            let server = hyper::Server::builder(incoming).serve(make_service_fn(move |_| {
+                let r = r.clone();
+                let c = c.clone();
+                let g = g.clone();
+                async move {
+                    Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
+                        let r = r.clone();
+                        let c = c.clone();
+                        let g = g.clone();
+                        async move {
+                            if req.uri().path() == FAST_RAFT_STREAM_PATH {
+                                handle_upgrade_request(req, r, c, g)
+                            } else {
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Body::empty())
+                                    .unwrap())
+                            }
+                        }
+                    }))
+                }
+            }));
+            let handle = tokio::spawn(async move {
+                let _ = server.await;
+            });
+            (addr, handle)
+        });
+
+        let queue = Arc::new(Queue::with_capacity(64));
+        let mut srv_cfg = Config::default();
+        // F-13: raft_msg_max_batch_size == 0 must not livelock.
+        srv_cfg.raft_msg_max_batch_size = 0;
+        let cfg_track = Arc::new(VersionTrack::new(srv_cfg));
+        let (snap_sched, _snap_rx) = tikv_util::worker::dummy_scheduler();
+        let rx = spawn_fast_raft_sender(
+            cluster_id,
+            1,
+            2,
+            0,
+            "127.0.0.1:20160".to_owned(),
+            addr.to_string(),
+            queue.clone(),
+            cfg_track,
+            router.clone(),
+            snap_sched,
+        );
+
+        let mut msg = RaftMessage::default();
+        msg.set_region_id(123);
+        let mut to_peer = Peer::default();
+        to_peer.set_id(20);
+        to_peer.set_store_id(2);
+        msg.set_to_peer(to_peer);
+        queue.push((msg, Instant::now())).unwrap();
+        queue.notify();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while router.msgs.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "zero-batch message not delivered");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(router.msgs.lock().unwrap()[0].get_region_id(), 123);
+
+        // F-03 + F-04: disconnecting the queue while idle must immediately stop
+        // the sender thread, detach fast_tx BEFORE sending on `rx`, and resolve `rx`.
+        let t0 = Instant::now();
+        queue.disconnect_for_test();
+        let res = rt.block_on(rx).unwrap();
+        assert!(res == RaftCallRes::Disconnected);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "disconnect took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(!queue.is_fast_active_for_test());
+
+        gate.stop();
+        server_handle.abort();
+
+        // C-08: Verify `FastRaftGate::stop()` waits for `active_async_streams`
+        // and rejects subsequent `try_enter_async_stream` entries.
+        let gate2 = Arc::new(FastRaftGate::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let gate2_bg = Arc::clone(&gate2);
+        let rel = thread::spawn(move || {
+            let async_guard = gate2_bg
+                .try_enter_async_stream()
+                .expect("active gate must allow async stream entry");
+            entered_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            drop(async_guard);
+        });
+        entered_rx.recv().unwrap();
+        let t0 = Instant::now();
+        gate2.stop();
+        assert!(t0.elapsed() >= Duration::from_millis(25));
+        assert_eq!(gate2.active_async_streams.load(Ordering::SeqCst), 0);
+        assert!(gate2.try_enter_async_stream().is_none());
+        rel.join().unwrap();
+    }
+
+    #[test]
+    fn test_fast_raft_multi_msg_frame_split_preserves_order() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recv_handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut region_ids = Vec::new();
+            let mut hdr = [0u8; 4];
+            while sock.read_exact(&mut hdr).is_ok() {
+                let len = u32::from_le_bytes(hdr) as usize;
+                let mut payload = vec![0u8; len];
+                sock.read_exact(&mut payload).unwrap();
+                let mut bm = BatchRaftMessage::default();
+                bm.merge_from_bytes(&payload).unwrap();
+                for m in bm.take_msgs().into_iter() {
+                    region_ids.push(m.get_region_id());
+                }
+            }
+            region_ids
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let queue = Queue::with_capacity(64);
+        let mut cfg = Config::default();
+        cfg.raft_msg_max_batch_size = 16;
+        cfg.max_grpc_send_msg_len = 10 * 1024 * 1024;
+        cfg.raft_client_grpc_send_msg_buffer = 0;
+        let cfg_track = Arc::new(VersionTrack::new(cfg.clone()));
+        let now = Instant::now();
+
+        let make_msg = |rid: u64, unestimated_len: usize| {
+            let mut m = RaftMessage::default();
+            m.set_region_id(rid);
+            m.mut_merge_target().set_start_key(vec![b'x'; unestimated_len]);
+            m
+        };
+        for rid in 1..=6u64 {
+            queue.push((make_msg(rid, 160), now)).unwrap();
+        }
+        let (snap_sched, _snap_rx) = tikv_util::worker::dummy_scheduler();
+        let mut inner = FastTxInner {
+            stream: client,
+            pending: Vec::new(),
+            pending_off: 0,
+            wire_buf: Vec::with_capacity(1024),
+            batch_msgs: BatchRaftMessage::default(),
+            batch: Vec::with_capacity(16),
+            split_pending: VecDeque::new(),
+            overflowing: None,
+            cfg,
+            cfg_tracker: cfg_track.tracker("test".into()),
+            peer_max_frame_len: 320,
+            router: CollectRouter::default(),
+            snap_scheduler: snap_sched,
+            peer_addr: "127.0.0.1:20160".to_owned(),
+            store_id: 2,
+            status_addr: addr.to_string(),
+            last_activity: now,
+            last_ping_sent: now,
+            ping_inflight_since: None,
+            last_rx_probe: now,
+            fallback_to_grpc: false,
+            failed: false,
+        };
+        let mut saw_split_pending = false;
+        for _ in 0..16 {
+            match inner.flush_one_batch_nonblocking(&queue) {
+                FlushOutcome::Empty => break,
+                FlushOutcome::Sent { has_more } => {
+                    if !inner.split_pending.is_empty() {
+                        saw_split_pending = true;
+                    }
+                    if !has_more {
+                        break;
+                    }
+                }
+                FlushOutcome::WouldBlock => {
+                    assert!(inner.drain_pending_blocking());
+                }
+                FlushOutcome::Failed => {
+                    panic!("multi-msg batch should split instead of failing");
+                }
+            }
+        }
+        assert!(
+            saw_split_pending,
+            "multi-msg batch must actually split via split_pending"
+        );
+        assert!(!inner.failed);
+        assert!(!inner.fallback_to_grpc);
+
+        // Single oversized message must cache gRPC fallback and return Failed.
+        let huge_store = 98765u64;
+        let huge_addr = "127.0.0.1:29999".to_string();
+        inner.store_id = huge_store;
+        inner.status_addr = huge_addr.clone();
+        clear_fallback_cache();
+        queue.push((make_msg(99, 512), now)).unwrap();
+        queue.push((make_msg(100, 10), now)).unwrap();
+        assert!(matches!(
+            inner.flush_one_batch_nonblocking(&queue),
+            FlushOutcome::Failed
+        ));
+        assert!(inner.failed);
+        assert!(!inner.fallback_to_grpc);
+        assert!(
+            is_fallback_cached(huge_store, &huge_addr),
+            "oversized single message must cache gRPC fallback"
+        );
+        clear_fallback_cache();
+
+        drop(inner);
+        let got = recv_handle.join().unwrap();
+        assert_eq!(got, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_is_valid_status_addr_for_peer_ipv6_and_loopback() {
+        assert!(is_valid_status_addr_for_peer("[::1]:20180", "[::1]:20160"));
+        assert!(is_valid_status_addr_for_peer(
+            "[0:0:0:0:0:0:0:1]:20180",
+            "[::1]:20160"
+        ));
+        assert!(is_valid_status_addr_for_peer(
+            "[2001:db8:0::1]:20180",
+            "[2001:db8::1]:20160"
+        ));
+        assert!(is_valid_status_addr_for_peer(
+            "127.0.0.1:20180",
+            "localhost:20160"
+        ));
+        assert!(is_valid_status_addr_for_peer(
+            "localhost:20180",
+            "127.0.0.1:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer(
+            "127.0.0.1:20180",
+            "10.0.0.1:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer(
+            "0.0.0.0:20180",
+            "0.0.0.0:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer("[::]:20180", "[::]:20160"));
+        assert!(!is_valid_status_addr_for_peer(
+            "127.0.0.1:20160",
+            "127.0.0.1:20160"
+        ));
+        assert!(!is_valid_status_addr_for_peer(
+            "127.0.0.1:0",
+            "127.0.0.1:20160"
+        ));
     }
 }

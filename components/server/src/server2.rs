@@ -1542,15 +1542,27 @@ where
         if let Some(gate) = self.fast_raft_gate.as_ref() {
             gate.stop();
         }
-        let mut servers = self.servers.unwrap();
-        servers
-            .server
-            .stop()
-            .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
-        self.node.as_mut().unwrap().stop();
-        self.region_info_accessor.as_mut().unwrap().stop();
+        if let Some(mut servers) = self.servers {
+            servers
+                .server
+                .stop()
+                .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
+            if let Some(node) = self.node.as_mut() {
+                node.stop();
+            }
+            if let Some(ria) = self.region_info_accessor.as_mut() {
+                ria.stop();
+            }
 
-        servers.lock_mgr.stop();
+            servers.lock_mgr.stop();
+        } else {
+            if let Some(node) = self.node.as_mut() {
+                node.stop();
+            }
+            if let Some(ria) = self.region_info_accessor.as_mut() {
+                ria.stop();
+            }
+        }
 
         if let Some(sst_worker) = self.sst_worker {
             sst_worker.stop_worker();
@@ -1776,7 +1788,9 @@ impl<CER: ConfiguredRaftEngine> TikvServer<CER> {
 /// - if data directories are not on SSDs
 /// - if the "TZ" environment variable is not set on unix
 fn pre_start() {
-    check_environment_variables();
+    if !tikv::server::local::is_embedded() {
+        check_environment_variables();
+    }
     for e in tikv_util::config::check_kernel() {
         warn!(
             "check: kernel";

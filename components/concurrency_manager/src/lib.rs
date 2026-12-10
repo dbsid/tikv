@@ -525,9 +525,10 @@ impl ConcurrencyManager {
     }
 
     /// Returns whether any in-memory 1PC lock (`use_one_pc == true`) is
-    /// currently installed in the lock table. Uses Acquire/Release ordering
-    /// with `KeyHandleGuard` lock updates so `Rc` readers executing after a
-    /// 1PC commit response cannot miss an active in-memory 1PC lock.
+    /// currently installed in the lock table. Uses `SeqCst` ordering paired
+    /// with `KeyHandleGuard::with_lock_one_pc` and `max_ts` (`SeqCst`) so `Rc`
+    /// readers executing after a 1PC commit response cannot miss an active
+    /// in-memory 1PC lock on weak memory models (ARM64).
     #[inline]
     pub fn has_one_pc_locks(&self) -> bool {
         self.lock_table.has_one_pc_locks()
@@ -1257,6 +1258,49 @@ mod tests {
         drop(g1);
         assert!(cm.has_one_pc_locks());
         drop(g2);
+        assert!(!cm.has_one_pc_locks());
+
+        // Verify Dekker visibility: `with_lock_one_pc(true, ...)` publishes
+        // `has_one_pc_locks() == true` BEFORE the closure runs (and thus before
+        // `cm.max_ts()` is read), and rolls back if the closure aborts or panics
+        // without installing a `use_one_pc` lock.
+        let k3 = Key::from_raw(b"k3");
+        let g3 = cm.lock_key(&k3).await;
+        let saw_inside_err = g3.with_lock_one_pc(true, |_| {
+            let visible = cm.has_one_pc_locks();
+            let _ = cm.max_ts();
+            visible
+        });
+        assert!(saw_inside_err);
+        assert!(!cm.has_one_pc_locks());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            g3.with_lock_one_pc(true, |_| {
+                assert!(cm.has_one_pc_locks());
+                panic!("simulated panic before setting lock");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!cm.has_one_pc_locks());
+
+        g3.with_lock_one_pc(true, |l| {
+            assert!(cm.has_one_pc_locks());
+            let mut lock = Lock::new(
+                txn_types::LockType::Put,
+                b"k3".to_vec(),
+                15.into(),
+                100,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+                false,
+            );
+            lock.use_one_pc = true;
+            *l = Some(lock);
+        });
+        assert!(cm.has_one_pc_locks());
+        drop(g3);
         assert!(!cm.has_one_pc_locks());
     }
 }

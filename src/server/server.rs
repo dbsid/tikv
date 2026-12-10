@@ -342,6 +342,7 @@ where
 
     fn start_grpc(&mut self) {
         info!("listening on addr"; "addr" => &self.local_addr);
+        crate::server::fast_raft::clear_fallback_cache();
         let mut grpc_server = self.builder_or_server.take().unwrap().right().unwrap();
         grpc_server.start();
         self.builder_or_server = Some(Either::Right(grpc_server));
@@ -427,6 +428,10 @@ where
 
     /// Stops the TiKV server.
     pub fn stop(&mut self) -> Result<()> {
+        crate::server::local::set_ready(false);
+        crate::server::local::unregister();
+        self.trans.stop();
+        crate::server::fast_raft::clear_fallback_cache();
         self.snap_worker.stop();
         if let Some(Either::Right(mut server)) = self.builder_or_server.take() {
             server.shutdown();

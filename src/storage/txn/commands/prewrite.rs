@@ -233,8 +233,16 @@ impl Prewrite {
         expected_prev_commit_ts: Option<TimeStamp>,
     ) -> Result<WriteResult> {
         let mut prewriter = self.into_prewriter();
+        // Optimistic prewrite must never skip constraint checks (parity with
+        // `From<PrewriteRequest>` in `commands/mod.rs`).
+        prewriter.kind.skip_constraint_check = false;
         if expected_prev_commit_ts.is_some() {
-            prewriter.kind.skip_constraint_check = false;
+            if prewriter.mutations.len() != 1 {
+                return Err(Error::from(ErrorInner::Other(box_err!(
+                    "expected_prev_commit_ts requires a single mutation, got {}",
+                    prewriter.mutations.len()
+                ))));
+            }
             prewriter.expected_prev_commit_ts = expected_prev_commit_ts;
         }
         prewriter.process_write(snapshot, context)
