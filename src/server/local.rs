@@ -510,6 +510,16 @@ pub fn enable_embedded() {
     DRAIN_TIMEOUT_MS.store(DEFAULT_DRAIN_TIMEOUT_MS, Ordering::Release);
     STOP_REQUESTED.store(false, Ordering::Release);
     EMBEDDED.store(true, Ordering::Release);
+    tikv_util::thread_group::set_embedded_fallback_properties(None);
+    tikv_util::thread_group::set_allow_unset_properties(true);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_embedded_for_test() {
+    unregister();
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    EMBEDDED.store(false, Ordering::SeqCst);
+    tikv_util::thread_group::set_allow_unset_properties(false);
 }
 
 /// Configures the maximum duration [`unregister`] waits for active synchronous
@@ -528,12 +538,12 @@ pub fn is_embedded() -> bool {
 /// Marks shutdown in progress so late startup calls cannot re-enable local
 /// serving after `stop()` has been requested.
 pub fn request_stop() {
-    STOP_REQUESTED.store(true, Ordering::Release);
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     READY.store(false, Ordering::Release);
 }
 
 pub fn is_stop_requested() -> bool {
-    STOP_REQUESTED.load(Ordering::Acquire)
+    STOP_REQUESTED.load(Ordering::SeqCst)
 }
 
 /// Registers the KV service of this process. No-op unless embedded.
@@ -768,6 +778,7 @@ mod tests {
         assert!(call(Default::default()).is_none());
 
         enable_embedded();
+        let _cleanup = tikv_util::DeferContext::new(reset_embedded_for_test);
         set_ready(false);
         let live2 = Arc::new(AtomicUsize::new(0));
         register(7, Box::new(Echo::new(live2.clone())));
@@ -822,7 +833,8 @@ mod tests {
         request_stop();
         set_ready(true);
         assert!(!is_ready());
-        STOP_REQUESTED.store(false, Ordering::SeqCst);
-        EMBEDDED.store(false, Ordering::SeqCst);
+        drop(_cleanup);
+        assert!(!is_embedded());
+        assert!(!tikv_util::thread_group::allow_unset_properties());
     }
 }

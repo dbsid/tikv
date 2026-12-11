@@ -22,6 +22,7 @@ use std::{
 
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use crossbeam::channel::TrySendError;
 use engine_traits::{CF_LOCK, CfName, KvEngine, MvccProperties, Snapshot};
 use futures::{Future, Stream, StreamExt, TryFutureExt, future::BoxFuture, task::AtomicWaker};
 use hybrid_engine::HybridEngineSnapshot;
@@ -40,7 +41,7 @@ use raft::{
 };
 pub use raft_extension::RaftRouterWrap;
 use raftstore::{
-    RegionInfoAccessor, SeekRegionCallback,
+    DiscardReason, RegionInfoAccessor, SeekRegionCallback,
     coprocessor::{
         Coprocessor, CoprocessorHost, ReadIndexObserver, RegionInfoProvider,
         dispatcher::BoxReadIndexObserver,
@@ -48,8 +49,9 @@ use raftstore::{
     errors::Error as RaftServerError,
     router::{LocalReadRouter, LocalSnapRequest, RaftStoreRouter, ReadContext},
     store::{
-        self, Callback as StoreCallback, RaftCmdExtraOpts, ReadIndexContext, ReadResponse,
-        RegionSnapshot, StoreMsg, WriteResponse, util::encode_start_ts_into_flag_data,
+        self, Callback as StoreCallback, RaftCmdExtraOpts, RaftCommand, ReadIndexContext,
+        ReadResponse, RegionSnapshot, StoreMsg, WriteResponse, transport::ProposalRouter,
+        util::encode_start_ts_into_flag_data,
     },
 };
 use thiserror::Error;
@@ -279,6 +281,9 @@ pub fn drop_on_applied_callback() -> WriteResponse {
     write_resp
 }
 
+const WRITE_EVENT_CLOSED: u8 = u8::MAX - 1;
+const WRITE_EVENT_FINISHED: u8 = u8::MAX;
+
 struct WriteResCore {
     ev: AtomicU8,
     result: UnsafeCell<Option<kv::Result<()>>>,
@@ -301,6 +306,9 @@ impl Stream for WriteResSub {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let mut s = self.as_mut();
+        if s.notified_ev >= WRITE_EVENT_CLOSED {
+            return Poll::Ready(None);
+        }
         let mut cur_ev = s.core.ev.load(Ordering::Acquire);
         if cur_ev == s.notified_ev {
             s.core.wake.register(cx.waker());
@@ -313,7 +321,8 @@ impl Stream for WriteResSub {
         match cur_ev {
             WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
             WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
-            u8::MAX => {
+            WRITE_EVENT_CLOSED => Poll::Ready(None),
+            WRITE_EVENT_FINISHED => {
                 let result = unsafe { (*s.core.result.get()).take().unwrap() };
                 Poll::Ready(Some(WriteEvent::Finished(result)))
             }
@@ -345,26 +354,159 @@ impl WriteResFeed {
         )
     }
 
+    fn is_finished(&self) -> bool {
+        self.core.ev.load(Ordering::Acquire) == WRITE_EVENT_FINISHED
+    }
+
     fn notify_proposed(&self) {
         self.core
             .ev
-            .store(WriteEvent::EVENT_PROPOSED, Ordering::Release);
+            .fetch_max(WriteEvent::EVENT_PROPOSED, Ordering::AcqRel);
         self.core.wake.wake();
     }
 
     fn notify_committed(&self) {
         self.core
             .ev
-            .store(WriteEvent::EVENT_COMMITTED, Ordering::Release);
+            .fetch_max(WriteEvent::EVENT_COMMITTED, Ordering::AcqRel);
         self.core.wake.wake();
+    }
+
+    fn notify_closed(&self) {
+        if self
+            .core
+            .ev
+            .fetch_max(WRITE_EVENT_CLOSED, Ordering::AcqRel)
+            < WRITE_EVENT_CLOSED
+        {
+            self.core.wake.wake();
+        }
     }
 
     fn notify(&self, result: kv::Result<()>) {
         unsafe {
             (*self.core.result.get()) = Some(result);
         }
-        self.core.ev.store(u8::MAX, Ordering::Release);
+        self.core.ev.store(WRITE_EVENT_FINISHED, Ordering::Release);
         self.core.wake.wake();
+    }
+}
+
+/// Terminal handle owned by `applied_cb` so dropping `applied_cb` without
+/// invoking it (for example when `MustCall::drop` observes `mark_shutdown()`)
+/// still closes `WriteResSub` with `Poll::Ready(None)` instead of leaking
+/// `PollAtWake <-> WriteResCore` and hanging `tikv_embed_stop`.
+struct WriteResTerminal(Option<WriteResFeed>);
+
+impl WriteResTerminal {
+    fn new(feed: WriteResFeed) -> Self {
+        Self(Some(feed))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0.as_ref().is_some_and(WriteResFeed::is_finished)
+    }
+
+    fn disarm(&mut self) {
+        self.0.take();
+    }
+
+    fn notify(&mut self, result: kv::Result<()>) {
+        if let Some(feed) = self.0.take() {
+            feed.notify(result);
+        }
+    }
+}
+
+impl Drop for WriteResTerminal {
+    fn drop(&mut self) {
+        if let Some(feed) = self.0.take() {
+            feed.notify_closed();
+        }
+    }
+}
+
+fn dispatch_write_command<S, PR>(
+    router: &PR,
+    cmd: RaftCmdRequest,
+    extra_opts: RaftCmdExtraOpts,
+    tx: &WriteResFeed,
+    subscribed: u8,
+    begin_instant: Instant,
+    on_applied: Option<OnAppliedCb>,
+) where
+    S: Snapshot + 'static,
+    PR: ProposalRouter<S>,
+{
+    let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
+        None
+    } else {
+        let tx = tx.clone();
+        Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
+    };
+    let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
+        None
+    } else {
+        let tx = tx.clone();
+        Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
+    };
+    let mut applied_tx = WriteResTerminal::new(tx.clone());
+    let drop_check_tx = tx.clone();
+    let applied_cb = must_call(
+        Box::new(move |resp: WriteResponse| {
+            if applied_tx.is_finished() {
+                applied_tx.disarm();
+                return;
+            }
+            fail_point!("applied_cb_return_undetermined_err", |_| {
+                applied_tx.notify(Err(kv::Error::from(Error::Undetermined(
+                    ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
+                ))));
+            });
+            let mut res = match on_write_result::<S>(resp) {
+                Ok(CmdRes::Resp(_)) => {
+                    ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
+                    ASYNC_REQUESTS_DURATIONS_VEC
+                        .write
+                        .observe(begin_instant.saturating_elapsed_secs());
+                    fail_point!("raftkv_async_write_finish");
+                    Ok(())
+                }
+                Ok(CmdRes::Snap(_)) => {
+                    Err(box_err!("unexpect snapshot, should mutate instead."))
+                }
+                Err(e) => Err(kv::Error::from(e)),
+            };
+            if let Some(cb) = on_applied {
+                cb(&mut res);
+            }
+            applied_tx.notify(res);
+        }),
+        move || {
+            if drop_check_tx.is_finished() {
+                WriteResponse {
+                    response: Default::default(),
+                }
+            } else {
+                drop_on_applied_callback()
+            }
+        },
+    );
+
+    let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
+    let region_id = cmd.get_header().get_region_id();
+    let mut raft_cmd = RaftCommand::new(cmd, cb);
+    raft_cmd.extra_opts = extra_opts;
+    if let Err(e) = ProposalRouter::send(router, raft_cmd) {
+        let (raft_cmd, send_err) = match e {
+            TrySendError::Full(cmd) => (cmd, RaftServerError::Transport(DiscardReason::Full)),
+            TrySendError::Disconnected(cmd) => (cmd, RaftServerError::RegionNotFound(region_id)),
+        };
+        // Notify the caller BEFORE dropping `raft_cmd` so `MustCall::drop`
+        // observes `is_finished() == true`, skips `drop_on_applied_callback()`
+        // and `on_applied`, and never writes `WriteResCore.result` twice.
+        tx.notify(Err(kv::Error::from(send_err)));
+        drop(raft_cmd);
     }
 }
 
@@ -583,59 +725,20 @@ where
 
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
-            let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
-                None
-            } else {
-                let tx = tx.clone();
-                Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
-            };
-            let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
-                None
-            } else {
-                let tx = tx.clone();
-                Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
-            };
-            let applied_tx = tx.clone();
-            let applied_cb = must_call(
-                Box::new(move |resp: WriteResponse| {
-                    fail_point!("applied_cb_return_undetermined_err", |_| {
-                        applied_tx.notify(Err(kv::Error::from(Error::Undetermined(
-                            ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
-                        ))));
-                    });
-                    let mut res = match on_write_result::<E::Snapshot>(resp) {
-                        Ok(CmdRes::Resp(_)) => {
-                            ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
-                            ASYNC_REQUESTS_DURATIONS_VEC
-                                .write
-                                .observe(begin_instant.saturating_elapsed_secs());
-                            fail_point!("raftkv_async_write_finish");
-                            Ok(())
-                        }
-                        Ok(CmdRes::Snap(_)) => {
-                            Err(box_err!("unexpect snapshot, should mutate instead."))
-                        }
-                        Err(e) => Err(kv::Error::from(e)),
-                    };
-                    if let Some(cb) = on_applied {
-                        cb(&mut res);
-                    }
-                    applied_tx.notify(res);
-                }),
-                drop_on_applied_callback,
-            );
-
-            let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
             let extra_opts = RaftCmdExtraOpts {
                 deadline: batch.deadline,
                 disk_full_opt: batch.disk_full_opt,
             };
-            res = self
-                .router
-                .send_command(cmd, cb, extra_opts)
-                .map_err(kv::Error::from);
-        }
-        if res.is_err() {
+            dispatch_write_command::<E::Snapshot, _>(
+                &*self.router,
+                cmd,
+                extra_opts,
+                &tx,
+                subscribed,
+                begin_instant,
+                on_applied,
+            );
+        } else {
             // Note that `on_applied` is not called in this case. We send message to the
             // channel here to notify the caller that the writing ended, like
             // how the `applied_cb` does.
@@ -1071,5 +1174,125 @@ mod tests {
 
         checker.on_step(&mut m, StateRole::Follower, None, None);
         assert_eq!(m.get_entries()[0].get_data(), rctx.to_bytes());
+    }
+
+    #[test]
+    fn test_write_res_sub_closes_when_applied_cb_dropped_during_shutdown() {
+        let prev_props = tikv_util::thread_group::current_properties();
+        let props = tikv_util::thread_group::GroupProperties::default();
+        props.mark_shutdown();
+        tikv_util::thread_group::set_properties(Some(props));
+        let _restore = tikv_util::DeferContext::new(move || {
+            tikv_util::thread_group::set_properties(prev_props);
+        });
+
+        let (tx, mut rx) = WriteResFeed::pair();
+        let mut applied_tx = WriteResTerminal::new(tx.clone());
+        let applied_cb = must_call(
+            Box::new(move |_resp: WriteResponse| {
+                applied_tx.notify(Ok(()));
+            }),
+            drop_on_applied_callback,
+        );
+
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut rx).poll_next(&mut cx), Poll::Pending));
+
+        tx.notify_proposed();
+        assert!(matches!(
+            Pin::new(&mut rx).poll_next(&mut cx),
+            Poll::Ready(Some(WriteEvent::Proposed))
+        ));
+
+        // Dropping `MustCall` under `mark_shutdown()` skips invoking the closure,
+        // so `WriteResTerminal::drop` must close the stream instead of hanging.
+        drop(applied_cb);
+        assert!(matches!(
+            Pin::new(&mut rx).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(
+            Pin::new(&mut rx).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn test_async_write_send_error_does_not_invoke_drop_callback_or_on_applied() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FailingRouter {
+            disconnected: bool,
+        }
+
+        impl ProposalRouter<engine_rocks::RocksSnapshot> for FailingRouter {
+            fn send(
+                &self,
+                cmd: RaftCommand<engine_rocks::RocksSnapshot>,
+            ) -> std::result::Result<(), TrySendError<RaftCommand<engine_rocks::RocksSnapshot>>>
+            {
+                if self.disconnected {
+                    Err(TrySendError::Disconnected(cmd))
+                } else {
+                    Err(TrySendError::Full(cmd))
+                }
+            }
+        }
+
+        let prev_props = tikv_util::thread_group::current_properties();
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let _restore = tikv_util::DeferContext::new(move || {
+            tikv_util::thread_group::set_properties(prev_props);
+        });
+
+        for disconnected in [false, true] {
+            let on_applied_called = Arc::new(AtomicBool::new(false));
+            let on_applied_called_clone = Arc::clone(&on_applied_called);
+            let on_applied: OnAppliedCb = Box::new(move |_res| {
+                on_applied_called_clone.store(true, Ordering::SeqCst);
+            });
+
+            let mut cmd = RaftCmdRequest::default();
+            cmd.mut_header().set_region_id(42);
+            let (tx, mut rx) = WriteResFeed::pair();
+            let router = FailingRouter { disconnected };
+            dispatch_write_command::<engine_rocks::RocksSnapshot, _>(
+                &router,
+                cmd,
+                RaftCmdExtraOpts::default(),
+                &tx,
+                WriteEvent::BASIC_EVENT,
+                Instant::now_coarse(),
+                Some(on_applied),
+            );
+
+            assert!(
+                !on_applied_called.load(Ordering::SeqCst),
+                "on_applied must not run on pre-proposal router send error"
+            );
+
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match Pin::new(&mut rx).poll_next(&mut cx) {
+                Poll::Ready(Some(WriteEvent::Finished(Err(KvError(box KvErrorInner::Request(
+                    err,
+                )))))) => {
+                    if disconnected {
+                        assert!(err.has_region_not_found(), "expected region_not_found: {err:?}");
+                        assert_eq!(err.get_region_not_found().get_region_id(), 42);
+                    } else {
+                        assert!(err.has_server_is_busy(), "expected server_is_busy: {err:?}");
+                    }
+                }
+                other => panic!("unexpected WriteResSub outcome: {other:?}"),
+            }
+            assert!(matches!(
+                Pin::new(&mut rx).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        }
     }
 }
