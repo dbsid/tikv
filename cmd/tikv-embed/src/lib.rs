@@ -151,6 +151,9 @@ struct ExitGuard;
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        tikv_util::thread_group::mark_shutdown();
+        local::set_ready(false);
+        local::unregister();
         STATE.store(STATE_EXITED, Ordering::SeqCst);
     }
 }
@@ -2386,6 +2389,7 @@ pub extern "C" fn tikv_embed_stop(graceful: bool, timeout_ms: u64) -> i32 {
             local::set_drain_timeout(Duration::from_millis(timeout_ms));
             let Some(runtime) = guard.as_mut() else {
                 local::request_stop();
+                tikv_util::thread_group::mark_shutdown();
                 let wait_until =
                     deadline.or_else(|| Instant::now().checked_add(Duration::from_secs(1)));
                 while has_in_flight_sync() || IN_FLIGHT_ASYNC.load(Ordering::SeqCst) > 0 {
@@ -2415,6 +2419,7 @@ pub extern "C" fn tikv_embed_stop(graceful: bool, timeout_ms: u64) -> i32 {
             // `STOP_REQUESTED`.
             let _ = runtime.service_event_tx.send(event);
             local::request_stop();
+            tikv_util::thread_group::mark_shutdown();
         }
 
         while STATE.load(Ordering::SeqCst) != STATE_EXITED {

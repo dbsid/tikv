@@ -299,7 +299,14 @@ where
         mut config: TikvConfig,
         tx: TikvMpsc::Sender<ServiceEvent>,
     ) -> TikvServer<ER> {
-        tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        let root_props = GroupProperties::default();
+        tikv_util::thread_group::set_properties(Some(root_props.clone()));
+        if tikv::server::local::is_embedded() {
+            tikv_util::thread_group::set_embedded_fallback_properties(Some(root_props.clone()));
+            if tikv::server::local::is_stop_requested() {
+                root_props.mark_shutdown();
+            }
+        }
         // It is okay use pd config and security config before `init_config`,
         // because these configs must be provided by command line, and only
         // used during startup process.

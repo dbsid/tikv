@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::identity,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant as StdInstant},
 };
 
@@ -549,7 +549,7 @@ impl<E: Engine> ImportSstService<E> {
         });
         let num_threads = cfg.num_threads;
         let cfg_mgr = ConfigManager::new(cfg, Arc::downgrade(&threads_clone));
-        handle.spawn(Self::tick(importer.clone(), cfg_mgr.clone()));
+        handle.spawn(Self::tick(Arc::downgrade(&importer), cfg_mgr.clone()));
         // Drop the initial pool to accept new tasks
         threads_clone.lock().unwrap().adjust_with(num_threads);
 
@@ -579,9 +579,12 @@ impl<E: Engine> ImportSstService<E> {
         self.cfg.clone()
     }
 
-    async fn tick(importer: Arc<SstImporter<E::Local>>, cfg: ConfigManager) {
+    async fn tick(importer: Weak<SstImporter<E::Local>>, cfg: ConfigManager) {
         loop {
             sleep(Duration::from_secs(10)).await;
+            let Some(importer) = importer.upgrade() else {
+                break;
+            };
 
             importer.update_config_memory_use_ratio(&cfg);
             importer.shrink_by_tick();

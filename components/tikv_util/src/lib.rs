@@ -716,6 +716,48 @@ impl ServerReadiness {
     }
 }
 
+const ASYNC_SAFE_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Wrapper around [`tokio::runtime::Runtime`] that avoids Tokio's drop-in-async
+/// panic when dropped from inside an active Tokio runtime context, while
+/// joining worker and blocking tasks with a bounded timeout on normal
+/// synchronous teardown.
+pub struct AsyncSafeRuntime(Option<tokio::runtime::Runtime>);
+
+impl AsyncSafeRuntime {
+    pub fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self(Some(runtime))
+    }
+
+    pub fn shutdown_background(mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Deref for AsyncSafeRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("async-safe runtime should exist before drop")
+    }
+}
+
+impl Drop for AsyncSafeRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            } else {
+                runtime.shutdown_timeout(ASYNC_SAFE_RUNTIME_SHUTDOWN_TIMEOUT);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -728,6 +770,48 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_async_safe_runtime_drop_outside_async_context_joins_blocking_work() {
+        tokio::runtime::Handle::try_current().unwrap_err();
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let finished_clone = finished.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let safe_rt = AsyncSafeRuntime::new(rt);
+        safe_rt.spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            finished_clone.store(true, Ordering::SeqCst);
+        });
+        drop(safe_rt);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "synchronous AsyncSafeRuntime drop must join in-flight blocking tasks"
+        );
+    }
+
+    #[test]
+    fn test_async_safe_runtime_drop_inside_async_context_does_not_panic() {
+        let outer = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        outer.block_on(async {
+            let inner = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let safe_rt = AsyncSafeRuntime::new(inner);
+            let val = safe_rt.spawn(async { 7usize }).await.unwrap();
+            assert_eq!(val, 7);
+            drop(safe_rt);
+        });
+    }
 
     #[test]
     fn test_panic_hook() {

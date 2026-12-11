@@ -35,7 +35,7 @@ use kvproto::{
     metapb::Region,
 };
 use tikv_util::{
-    Either, HandyRwLock,
+    AsyncSafeRuntime, Either, HandyRwLock,
     codec::{
         bytes::{decode_bytes_in_place, encode_bytes},
         number::{NumberEncoder, U64_SIZE},
@@ -48,7 +48,7 @@ use tikv_util::{
     thread_name_prefix::SST_IMPORT_MISC_THREAD,
     time::{Instant, Limiter},
 };
-use tokio::{runtime::Runtime, sync::OnceCell};
+use tokio::sync::OnceCell;
 use txn_types::{Key, TimeStamp, WriteRef, WriteType};
 
 use crate::{
@@ -229,7 +229,7 @@ pub struct SstImporter<E: KvEngine> {
     backend_config: BackendConfig,
     cached_storage: CacheMap<StorageBackendFactory>,
     // We need to keep reference to the runtime so background tasks won't be dropped.
-    _download_rt: Runtime,
+    _download_rt: AsyncSafeRuntime,
     file_locks: Arc<DashMap<String, (CacheKvFile, Instant)>>,
     memory_quota: Arc<MemoryQuota>,
     multi_master_keys_backend: MultiMasterKeyBackend,
@@ -283,7 +283,7 @@ impl<E: KvEngine> SstImporter<E> {
             backend_config: Default::default(),
             file_locks: Arc::new(DashMap::default()),
             cached_storage,
-            _download_rt: download_rt,
+            _download_rt: AsyncSafeRuntime::new(download_rt),
             memory_quota: Arc::new(MemoryQuota::new(memory_limit as _)),
             multi_master_keys_backend: MultiMasterKeyBackend::new(),
         })
