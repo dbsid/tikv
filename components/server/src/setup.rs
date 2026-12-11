@@ -44,6 +44,9 @@ macro_rules! fatal {
         } else {
             eprintln!($lvl $(, $arg)*);
         }
+        if ::tikv::server::local::is_embedded() {
+            panic!($lvl $(, $arg)*);
+        }
         slog_global::clear_global();
         ::std::process::exit(1)
     })

@@ -1177,8 +1177,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let region_id = ctx.region_id;
         let write_size = to_be_write.size();
-        let flow_controlled = self.inner.flow_controller.enabled();
-        if flow_controlled {
+        let mut flow_unconsume = None;
+        if self.inner.flow_controller.enabled() {
             if self.inner.flow_controller.should_drop(region_id)
                 || !self.inner.flow_controller.is_unlimited(region_id)
             {
@@ -1189,6 +1189,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 self.inner.flow_controller.unconsume(region_id, write_size);
                 return SyncPrewriteOnePcStart::Fallback;
             }
+            flow_unconsume = Some((region_id, write_size));
         }
 
         let use_async_apply = self.inner.enable_async_apply_prewrite
@@ -1204,15 +1205,23 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             lock_guards: Option<G>,
             latch_guard: Option<OwnedSyncLatchGuard<E, L>>,
             budget_guard: Option<OwnedSyncWriteBudgetGuard<E, L>>,
+            flow_controller: Arc<FlowController>,
+            flow_unconsume: Option<(u64, usize)>,
         }
         impl<G, E: Engine, L: LockManager> InflightWriteGuards<G, E, L> {
             fn release_locks(&mut self) {
                 drop(self.lock_guards.take());
             }
+            fn disarm_flow_unconsume(&mut self) {
+                self.flow_unconsume = None;
+            }
             fn release_all(mut self) {
                 drop(self.lock_guards.take());
                 drop(self.latch_guard.take());
                 drop(self.budget_guard.take());
+                if let Some((region_id, write_size)) = self.flow_unconsume.take() {
+                    self.flow_controller.unconsume(region_id, write_size);
+                }
             }
         }
         impl<G, E: Engine, L: LockManager> Drop for InflightWriteGuards<G, E, L> {
@@ -1225,12 +1234,17 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 drop(self.lock_guards.take());
                 drop(self.latch_guard.take());
                 drop(self.budget_guard.take());
+                if let Some((region_id, write_size)) = self.flow_unconsume.take() {
+                    self.flow_controller.unconsume(region_id, write_size);
+                }
             }
         }
         let mut guards = InflightWriteGuards {
             lock_guards: Some(lock_guards),
             latch_guard: Some(latch_guard),
             budget_guard: Some(budget_guard),
+            flow_controller: self.inner.flow_controller.clone(),
+            flow_unconsume,
         };
         let sched = self.clone();
         let fut = async move {
@@ -1270,6 +1284,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                     WriteEvent::Proposed => {}
                     WriteEvent::Finished(res) => match res {
                         Ok(()) => {
+                            // Write succeeded: keep consumed flow quota.
+                            guards.disarm_flow_unconsume();
                             // Release memory locks before updating txn_status_cache & latches,
                             // matching `on_write_finished`.
                             guards.release_locks();
@@ -1333,9 +1349,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                                     "cid" => cid,
                                     "replied" => replied,
                                 );
-                            }
-                            if definitely_uncommitted && flow_controlled {
-                                sched.inner.flow_controller.unconsume(region_id, write_size);
                             }
                             guards.release_all();
                             if !replied {
@@ -1471,13 +1484,21 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 }
                 Ok(()) => {
                     SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
+                    // Downgrade to Weak before awaiting the deadline timer (which can be
+                    // up to 24h) so shutdown is not blocked from dropping TxnSchedulerInner
+                    // and its SchedPool threads.
+                    let weak_inner = Arc::downgrade(&sched.inner);
+                    drop(sched);
                     // Check deadline in background.
                     GLOBAL_TIMER_HANDLE
                         .delay(deadline.to_std_instant())
                         .compat()
                         .await
                         .unwrap();
-                    let cb = sched.inner.try_own_and_take_cb(cid);
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let cb = inner.try_own_and_take_cb(cid);
                     if let Some(cb) = cb {
                         GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
                             let now = Instant::now();

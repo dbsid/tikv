@@ -190,10 +190,12 @@ impl Queue {
             if let Some(th) = self.fast_thread.lock().unwrap().as_ref() {
                 th.unpark();
             }
-            if let Some(w) = self.waker.lock().unwrap().take() {
+            let w = self.waker.lock().unwrap().take();
+            if let Some(w) = w {
                 w.wake();
             }
-            if let Some(w) = self.disconnect_waker.lock().unwrap().take() {
+            let w = self.disconnect_waker.lock().unwrap().take();
+            if let Some(w) = w {
                 w.wake();
             }
         }
@@ -271,7 +273,8 @@ impl Queue {
         // Ensure a gRPC fallback consumer that parked its waker concurrently
         // is woken if messages remain buffered.
         if !self.buf.is_empty() {
-            if let Some(w) = self.waker.lock().unwrap().take() {
+            let w = self.waker.lock().unwrap().take();
+            if let Some(w) = w {
                 w.wake();
             }
         }

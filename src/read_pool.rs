@@ -194,6 +194,9 @@ async fn admission_and_enqueue(
             }
         }
     }
+    if tikv_util::thread_group::is_shutdown(false) {
+        return Err(ReadPoolError::UnifiedReadPoolFull);
+    }
     gauge.inc();
     remote.spawn(task_cell);
     Ok(())

@@ -358,6 +358,10 @@ struct CmdEpochChecker<S: Snapshot> {
     // peer.
     proposed_admin_cmd: VecDeque<ProposedAdminCmd<S>>,
     term: u64,
+    // Tracks an unapplied `PrepareFlashback` in the current term so normal writes
+    // proposed after it cannot skip apply via `must_pass_epoch_check` before
+    // `ApplyFsm` rejects them with `FlashbackInProgress`.
+    pending_prepare_flashback_index: u64,
 }
 
 impl<S: Snapshot> Default for CmdEpochChecker<S> {
@@ -365,6 +369,7 @@ impl<S: Snapshot> Default for CmdEpochChecker<S> {
         CmdEpochChecker {
             proposed_admin_cmd: VecDeque::new(),
             term: 0,
+            pending_prepare_flashback_index: 0,
         }
     }
 }
@@ -374,12 +379,17 @@ impl<S: Snapshot> CmdEpochChecker<S> {
         assert!(term >= self.term);
         if term > self.term {
             self.term = term;
+            self.pending_prepare_flashback_index = 0;
             for cmd in self.proposed_admin_cmd.drain(..) {
                 for cb in cmd.cbs {
                     apply::notify_stale_req(term, cb);
                 }
             }
         }
+    }
+
+    fn has_pending_prepare_flashback(&self) -> bool {
+        self.pending_prepare_flashback_index != 0
     }
 
     /// Check if the proposal can be proposed on the basis of its epoch and
@@ -407,6 +417,9 @@ impl<S: Snapshot> CmdEpochChecker<S> {
                 .is_none()
         );
 
+        if cmd_type == AdminCmdType::PrepareFlashback {
+            self.pending_prepare_flashback_index = index;
+        }
         if epoch_state.change_conf_ver || epoch_state.change_ver {
             if let Some(cmd) = self.proposed_admin_cmd.back() {
                 assert!(cmd.index < index);
@@ -441,6 +454,11 @@ impl<S: Snapshot> CmdEpochChecker<S> {
 
     fn advance_apply(&mut self, index: u64, term: u64, region: &metapb::Region) {
         self.maybe_update_term(term);
+        if self.pending_prepare_flashback_index != 0
+            && index >= self.pending_prepare_flashback_index
+        {
+            self.pending_prepare_flashback_index = 0;
+        }
         while !self.proposed_admin_cmd.is_empty() {
             let cmd = self.proposed_admin_cmd.front_mut().unwrap();
             if cmd.index <= index {
@@ -4181,7 +4199,8 @@ where
                     term: self.term(),
                     cb,
                     propose_time: None,
-                    must_pass_epoch_check: has_applied_to_current_term,
+                    must_pass_epoch_check: has_applied_to_current_term
+                        && !self.cmd_epoch_checker.has_pending_prepare_flashback(),
                     sent: false,
                 };
                 if let Some(cmd_type) = req_admin_cmd_type {
@@ -7204,6 +7223,20 @@ mod tests {
         epoch_checker.advance_apply(4, 10, &region);
         // Have no effect on `proposed_admin_cmd`
         assert_eq!(epoch_checker.proposed_admin_cmd.len(), 2);
+
+        // Verify pending PrepareFlashback disables early Committed ack until applied or term changes.
+        let mut fb_checker = CmdEpochChecker::<KvTestSnapshot>::default();
+        assert!(!fb_checker.has_pending_prepare_flashback());
+        fb_checker.post_propose(AdminCmdType::PrepareFlashback, 12, 10);
+        assert!(fb_checker.has_pending_prepare_flashback());
+        fb_checker.advance_apply(11, 10, &region);
+        assert!(fb_checker.has_pending_prepare_flashback());
+        fb_checker.advance_apply(12, 10, &region);
+        assert!(!fb_checker.has_pending_prepare_flashback());
+        fb_checker.post_propose(AdminCmdType::PrepareFlashback, 15, 10);
+        assert!(fb_checker.has_pending_prepare_flashback());
+        fb_checker.maybe_update_term(11);
+        assert!(!fb_checker.has_pending_prepare_flashback());
 
         epoch_checker.advance_apply(5, 10, &region);
         // Left one change peer admin cmd

@@ -2019,13 +2019,14 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             );
             let _ = self.stream.shutdown(Shutdown::Both);
             record_fallback_cache(self.store_id, &self.status_addr);
+            self.router.report_store_unreachable(self.store_id);
             self.batch_msgs.clear();
             self.split_pending.clear();
             self.overflowing = None;
             self.wire_buf.clear();
             self.maybe_shrink_tx_bufs();
             self.failed = true;
-            self.fallback_to_grpc = false;
+            self.fallback_to_grpc = true;
             return FlushOutcome::Failed;
         }
         let payload_len = self.wire_buf.len() - 4;
@@ -2274,6 +2275,53 @@ impl<R: RaftExtension + 'static> FastTxDispatchTarget for FastTxHandle<R> {
 /// Spawns a dedicated low-latency TCP sender thread for `queue`, while
 /// attaching an inline non-blocking flusher so `Queue::notify()` writes
 /// directly to the socket without waiting for an OS thread wakeup.
+static FAST_TX_THREADS: std::sync::OnceLock<Mutex<Vec<thread::JoinHandle<()>>>> =
+    std::sync::OnceLock::new();
+
+fn track_fast_tx_thread(handle: thread::JoinHandle<()>) {
+    let lock = FAST_TX_THREADS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|h| !h.is_finished());
+    guard.push(handle);
+}
+
+/// Joins any spawned `fast-raft-tx-*` threads during server teardown with a
+/// bounded wait so detached TX threads do not outlive `Server::stop()`.
+pub(crate) fn stop_tx_threads() {
+    let Some(lock) = FAST_TX_THREADS.get() else {
+        return;
+    };
+    let mut handles = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if handles.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut remaining = Vec::new();
+        for h in handles {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                remaining.push(h);
+            }
+        }
+        if remaining.is_empty() || Instant::now() >= deadline {
+            if !remaining.is_empty() {
+                warn!(
+                    "fast_raft stop_tx_threads timed out waiting for tx threads";
+                    "remaining" => remaining.len()
+                );
+            }
+            break;
+        }
+        handles = remaining;
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Returns a receiver that resolves to `RaftCallRes::Fallback` if the peer does
 /// not support `tikv-raft-v1` (or an oversized frame requires gRPC), or
 /// `RaftCallRes::Disconnected` when the stream closes or errors.
@@ -2330,6 +2378,11 @@ where
                 return;
             }
         };
+
+        if tx.is_canceled() || queue.is_disconnected() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
 
         if let Err(e) = stream.set_nonblocking(true) {
             warn!(
@@ -2515,11 +2568,14 @@ where
         });
     });
 
-    if let Err(e) = spawn_res {
-        warn!("fast_raft spawn tx thread failed"; "store_id" => store_id, "err" => ?e);
-        let (fallback_tx, fallback_rx) = oneshot::channel();
-        let _ = fallback_tx.send(RaftCallRes::Fallback);
-        return fallback_rx;
+    match spawn_res {
+        Ok(join_handle) => track_fast_tx_thread(join_handle),
+        Err(e) => {
+            warn!("fast_raft spawn tx thread failed"; "store_id" => store_id, "err" => ?e);
+            let (fallback_tx, fallback_rx) = oneshot::channel();
+            let _ = fallback_tx.send(RaftCallRes::Fallback);
+            return fallback_rx;
+        }
     }
     rx
 }
@@ -3086,7 +3142,10 @@ mod tests {
             FlushOutcome::Failed
         ));
         assert!(inner.failed);
-        assert!(!inner.fallback_to_grpc);
+        assert!(
+            inner.fallback_to_grpc,
+            "oversized single message must request immediate gRPC fallback"
+        );
         assert!(
             is_fallback_cached(huge_store, &huge_addr),
             "oversized single message must cache gRPC fallback"
