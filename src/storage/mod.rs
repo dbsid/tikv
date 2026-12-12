@@ -3848,20 +3848,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
 
         let metadata = metadata.deep_clone();
-        let read_pool = self.read_pool.clone();
-        FuturesEither::Right(async move {
-            read_pool
-                .spawn_handle(
-                    future,
-                    priority,
-                    task_id,
-                    metadata,
-                    resource_limiter,
-                    admission_deadline,
-                )
-                .map_err(read_pool_spawn_error)
-                .await?
-        })
+        let res = self.read_pool.spawn_handle(
+            future,
+            priority,
+            task_id,
+            metadata,
+            resource_limiter,
+            admission_deadline,
+        );
+        FuturesEither::Right(async move { res.map_err(read_pool_spawn_error).await? })
     }
 
     pub fn update_txn_status_cache(

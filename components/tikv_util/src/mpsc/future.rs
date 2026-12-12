@@ -105,9 +105,13 @@ impl<T: Send> Sender<T> {
     /// Sends the message with the specified wake policy.
     #[inline]
     pub fn send_with(&self, t: T, policy: WakePolicy) -> Result<(), SendError<T>> {
-        if self.queue.liveness.load(Ordering::Acquire) & RECEIVER_COUNT_BASE != 0 {
+        if self.queue.liveness.load(Ordering::SeqCst) & RECEIVER_COUNT_BASE != 0 {
             let res = self.queue.queue.push_back(t);
-            self.queue.wake(policy);
+            if self.queue.liveness.load(Ordering::SeqCst) & RECEIVER_COUNT_BASE == 0 {
+                let _ = self.queue.waker.take();
+            } else {
+                self.queue.wake(policy);
+            }
             return res;
         }
         Err(SendError(t))
@@ -210,7 +214,8 @@ impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.queue
             .liveness
-            .fetch_sub(RECEIVER_COUNT_BASE, Ordering::Release);
+            .fetch_sub(RECEIVER_COUNT_BASE, Ordering::SeqCst);
+        let _ = self.queue.waker.take();
     }
 }
 
@@ -558,5 +563,33 @@ mod tests {
         tx.send(2).unwrap_err();
         assert_eq!(rx.try_recv().unwrap(), 1);
         rx.try_recv().unwrap_err();
+    }
+
+    #[test]
+    fn test_receiver_drop_releases_waker() {
+        struct TrackWaker(Arc<AtomicBool>);
+        impl futures::task::ArcWake for TrackWaker {
+            fn wake_by_ref(_arc_self: &Arc<Self>) {}
+        }
+        impl Drop for TrackWaker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, mut rx) = super::unbounded::<u32>(WakePolicy::Immediately);
+        let waker_dropped = Arc::new(AtomicBool::new(false));
+        let track_waker = Arc::new(TrackWaker(waker_dropped.clone()));
+        let waker = futures::task::waker(track_waker);
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut rx).poll_next(&mut cx), Poll::Pending));
+        drop(waker);
+        assert!(!waker_dropped.load(Ordering::SeqCst));
+
+        // Dropping receiver must immediately release any registered waker even
+        // while `tx` remains alive.
+        drop(rx);
+        assert!(waker_dropped.load(Ordering::SeqCst));
+        drop(tx);
     }
 }

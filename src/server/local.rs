@@ -508,8 +508,8 @@ thread_local! {
 /// handlers; the host process owns shutdown.
 pub fn enable_embedded() {
     DRAIN_TIMEOUT_MS.store(DEFAULT_DRAIN_TIMEOUT_MS, Ordering::Release);
-    STOP_REQUESTED.store(false, Ordering::Release);
-    EMBEDDED.store(true, Ordering::Release);
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    EMBEDDED.store(true, Ordering::SeqCst);
     tikv_util::thread_group::set_embedded_fallback_properties(None);
     tikv_util::thread_group::set_allow_unset_properties(true);
 }
@@ -539,7 +539,7 @@ pub fn is_embedded() -> bool {
 /// serving after `stop()` has been requested.
 pub fn request_stop() {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
-    READY.store(false, Ordering::Release);
+    READY.store(false, Ordering::SeqCst);
 }
 
 pub fn is_stop_requested() -> bool {
@@ -552,11 +552,11 @@ pub fn register(store_id: u64, service: Box<dyn LocalKvService>) {
         return;
     }
     let reg = Arc::new(Registered::new(service));
-    let old = SERVICE
-        .write()
-        .ok()
-        .and_then(|mut guard| guard.replace(reg));
-    STORE_ID.store(store_id, Ordering::Release);
+    let old = {
+        let mut guard = SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        STORE_ID.store(store_id, Ordering::SeqCst);
+        guard.replace(reg)
+    };
     if let Some(old) = old {
         drain_and_clear(old);
     }
@@ -565,17 +565,17 @@ pub fn register(store_id: u64, service: Box<dyn LocalKvService>) {
 /// Marks the local service as able to serve requests. Called once the gRPC
 /// server is running, so the store is registered in PD and reachable by peers.
 pub fn set_ready(ready: bool) {
-    if ready && STOP_REQUESTED.load(Ordering::Acquire) {
+    if ready && STOP_REQUESTED.load(Ordering::SeqCst) {
         return;
     }
-    READY.store(ready, Ordering::Release);
+    READY.store(ready, Ordering::SeqCst);
 }
 
 /// Returns whether a registered service is ready to serve requests.
 pub fn is_ready() -> bool {
-    READY.load(Ordering::Acquire)
-        && STORE_ID.load(Ordering::Acquire) != 0
-        && !STOP_REQUESTED.load(Ordering::Acquire)
+    READY.load(Ordering::SeqCst)
+        && STORE_ID.load(Ordering::SeqCst) != 0
+        && !STOP_REQUESTED.load(Ordering::SeqCst)
 }
 
 /// Returns the store ID of the registered service, or 0.
@@ -658,7 +658,11 @@ fn with_service_mut<T>(f: impl FnOnce(&mut dyn LocalKvService) -> T) -> Option<T
     if !is_ready() {
         return None;
     }
-    let reg = SERVICE.read().ok()?.as_ref()?.clone();
+    let reg = SERVICE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .clone();
     if reg.stopped.load(Ordering::Acquire) {
         return None;
     }
@@ -711,8 +715,11 @@ fn drain_and_clear(reg: Arc<Registered>) {
 /// down storage pools.
 pub fn unregister() {
     set_ready(false);
-    let old = SERVICE.write().ok().and_then(|mut guard| guard.take());
-    STORE_ID.store(0, Ordering::Release);
+    let old = {
+        let mut guard = SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        STORE_ID.store(0, Ordering::SeqCst);
+        guard.take()
+    };
     if let Some(reg) = old {
         drain_and_clear(reg);
     }

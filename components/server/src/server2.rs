@@ -168,8 +168,8 @@ fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     tikv.init_cgroup_monitor();
     tikv.init_storage_stats_task();
     tikv.init_max_ts_updater();
-    tikv.run_server(server_config);
     tikv.run_status_server();
+    tikv.run_server(server_config);
     tikv.core.init_quota_tuning_task(tikv.quota_limiter.clone());
 
     tikv::server::local::set_ready(true);
@@ -1552,7 +1552,7 @@ where
         if let Some(mut servers) = self.servers {
             servers
                 .server
-                .stop()
+                .stop_before_raft()
                 .unwrap_or_else(|e| fatal!("failed to stop server: {}", e));
             if let Some(node) = self.node.as_mut() {
                 node.stop();
@@ -1562,6 +1562,7 @@ where
             }
 
             servers.lock_mgr.stop();
+            servers.server.stop_read_pool();
         } else {
             if let Some(node) = self.node.as_mut() {
                 node.stop();
@@ -1616,6 +1617,27 @@ where
     }
 
     fn wait_for_leader_eviction(&self, now: Instant) {
+        if tikv::server::local::is_embedded() {
+            if let Ok(stores) = self.pd_client.get_all_stores(true) {
+                let up_tikv_stores = stores
+                    .iter()
+                    .filter(|s| {
+                        s.get_state() == kvproto::metapb::StoreState::Up
+                            && !s
+                                .get_labels()
+                                .iter()
+                                .any(|l| l.get_key() == "engine" && l.get_value() == "tiflash")
+                    })
+                    .count();
+                if up_tikv_stores <= 1 {
+                    info!(
+                        "Skipping leader eviction wait in single-store embedded TiKV";
+                        "up_tikv_stores" => up_tikv_stores
+                    );
+                    return;
+                }
+            }
+        }
         let timeout = self.core.config.server.graceful_shutdown_timeout.0;
         let region_info_accessor = self.region_info_accessor.as_ref().unwrap();
         let check_interval = Duration::from_secs(1);

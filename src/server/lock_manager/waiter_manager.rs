@@ -362,6 +362,15 @@ impl WaitTable {
         Some(waiter)
     }
 
+    fn drain_all(&mut self) -> Vec<Waiter> {
+        let count = self.waiter_pool.len();
+        if count > 0 {
+            self.waiter_count.fetch_sub(count, Ordering::SeqCst);
+        }
+        self.wait_table.clear();
+        self.waiter_pool.drain().map(|(_, w)| w).collect()
+    }
+
     fn take_registered_edge(&mut self, token: LockWaitToken) -> Option<KeyLockWaitInfo> {
         self.waiter_pool.get_mut(&token)?.registered_edge.take()
     }
@@ -706,6 +715,18 @@ impl FutureRunnable<Task> for WaiterManager {
                 self.default_wait_for_lock_timeout,
                 // self.wake_up_delay_duration,
             ),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let waiters = self.wait_table.borrow_mut().drain_all();
+        for waiter in waiters {
+            let start_ts = waiter.start_ts;
+            let edge = waiter.registered_edge.clone();
+            let _wait_info = waiter.cancel_for_timeout();
+            if let Some(edge) = edge {
+                self.detector_scheduler.clean_up_wait_for(start_ts, edge);
+            }
         }
     }
 }
@@ -1606,6 +1627,36 @@ pub mod tests {
         flush_waiter_mgr(&scheduler);
         wait_for_counts(&counters, 0, 0);
         worker.stop().unwrap();
+        counters.detect_worker.stop().unwrap();
+    }
+
+    #[test]
+    fn test_shutdown_cancels_pending_waiters() {
+        let (mut worker, scheduler, mut counters) = start_waiter_manager_counting(60_000);
+        let (waiter, _lock_info, rx) = new_fair_test_waiter(10.into(), 100.into(), b"shutdown-key");
+        scheduler.wait_for(
+            LockWaitToken(Some(1)),
+            1,
+            RegionEpoch::default(),
+            1,
+            waiter.start_ts,
+            waiter.wait_info,
+            WaitTimeout::Millis(60_000),
+            waiter.cancel_callback,
+            DiagnosticContext::default(),
+            false,
+        );
+        flush_waiter_mgr(&scheduler);
+        // Stopping the worker must invoke FutureRunnable::shutdown() and cancel
+        // the 60s waiter immediately instead of stranding its callback.
+        worker.stop().unwrap();
+        let err = block_on(rx).expect("pending waiter must be canceled during shutdown");
+        assert!(matches!(
+            err,
+            StorageError(box StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                MvccError(box MvccErrorInner::KeyIsLocked(_))
+            ))))
+        ));
         counters.detect_worker.stop().unwrap();
     }
 }

@@ -426,11 +426,15 @@ where
         Ok(())
     }
 
-    /// Stops the TiKV server.
-    pub fn stop(&mut self) -> Result<()> {
+    /// Stops network/local ingress and transport workers before stopping
+    /// raftstore, while keeping `yatp_read_pool` alive so pending read-index
+    /// callbacks dropped during raftstore teardown can wake and cancel timers
+    /// promptly instead of stranding `GLOBAL_TIMER_HANDLE` futures.
+    pub fn stop_before_raft(&mut self) -> Result<()> {
         crate::server::local::set_ready(false);
         crate::server::local::unregister();
         self.trans.stop();
+        crate::server::fast_raft::stop_tx_threads();
         crate::server::fast_raft::clear_fallback_cache();
         self.snap_worker.stop();
         if let Some(Either::Right(mut server)) = self.builder_or_server.take() {
@@ -439,8 +443,20 @@ where
         if let Some(pool) = self.stats_pool.take() {
             pool.shutdown_background();
         }
-        let _ = self.yatp_read_pool.take();
         self.health_controller.shutdown();
+        Ok(())
+    }
+
+    /// Shuts down the unified yatp read pool after raftstore and lock manager
+    /// have finished draining pending callbacks.
+    pub fn stop_read_pool(&mut self) {
+        let _ = self.yatp_read_pool.take();
+    }
+
+    /// Stops the TiKV server.
+    pub fn stop(&mut self) -> Result<()> {
+        self.stop_before_raft()?;
+        self.stop_read_pool();
         Ok(())
     }
 
