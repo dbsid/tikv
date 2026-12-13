@@ -52,11 +52,13 @@ pub struct FastContext<'a> {
     pub api_version: i32,
     pub request_origin: i32,
     pub busy_threshold_ms: u32,
+    pub keyspace_id: u32,
     pub not_fill_cache: bool,
     pub sync_log: bool,
     pub record_time_stat: bool,
     pub record_scan_stat: bool,
     pub resolved_locks_len: u8,
+    pub has_keyspace_id: bool,
     pub request_source: &'a [u8],
     pub resource_group_name: &'a [u8],
 }
@@ -226,6 +228,7 @@ pub struct FastCopRequest<'a> {
 #[derive(Debug)]
 pub struct FastCopResponse {
     pub data: Vec<u8>,
+    pub range: Option<(Vec<u8>, Vec<u8>)>,
     pub is_cache_hit: bool,
     pub can_be_cached: bool,
     pub cache_last_version: u64,
@@ -329,17 +332,6 @@ pub trait LocalKvService: Send + 'static {
         &self,
         req: BatchCommandsRequestRequest,
     ) -> BoxFuture<'static, Result<BatchCommandsResponseResponse, Error>>;
-
-    /// Tries to execute one batch command request synchronously on the calling
-    /// thread without spawning onto TiKV thread pools. Returns `None` if the
-    /// request must fall back to the asynchronous [`LocalKvService::call`]
-    /// path.
-    fn try_call_sync(
-        &mut self,
-        _req: BatchCommandsRequestRequest,
-    ) -> Option<Result<BatchCommandsResponseResponse, Error>> {
-        None
-    }
 
     /// Tries to execute a point `Get` synchronously without protobuf encoding.
     fn try_get_sync_fast(
@@ -589,15 +581,6 @@ pub fn call(
     req: BatchCommandsRequestRequest,
 ) -> Option<BoxFuture<'static, Result<BatchCommandsResponseResponse, Error>>> {
     with_service(|s| s.call(req))
-}
-
-/// Tries to execute `req` synchronously on the calling thread. Returns `None`
-/// if no service is ready or if the command must use the asynchronous [`call`]
-/// path.
-pub fn try_call_sync(
-    req: BatchCommandsRequestRequest,
-) -> Option<Result<BatchCommandsResponseResponse, Error>> {
-    with_service_mut(|s| s.try_call_sync(req)).flatten()
 }
 
 /// Tries to execute a point `Get` synchronously without protobuf encoding.

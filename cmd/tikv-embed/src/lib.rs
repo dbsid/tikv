@@ -5,15 +5,11 @@
 //! The host process (for example `tidb-one-server`, a TiDB build that links
 //! this library through cgo) starts TiKV on a background thread with
 //! [`tikv_embed_start`], waits for it with [`tikv_embed_wait_ready`], installs
-//! a completion callback with [`tikv_embed_set_done`], and then sends requests
-//! for the local store through [`tikv_embed_submit`]. A request is a
-//! protobuf-encoded `tikvpb.BatchCommandsRequest.Request`; the response is a
-//! protobuf-encoded `tikvpb.BatchCommandsResponse.Response`. A request that
-//! finishes within a short wait is answered synchronously; a longer one is
-//! answered through the callback from a TiKV thread, so no host thread waits
-//! long for TiKV, the host can give up on a request (cancellation, timeout)
-//! and many requests can be in flight. TiKV still serves gRPC for remote
-//! clients, PD and Raft peers.
+//! a completion callback with [`tikv_embed_set_done_v2`], and then sends
+//! requests for the local store through the synchronous `tikv_embed_*_sync`
+//! fast paths, [`tikv_embed_prewrite_submit`], or asynchronous
+//! [`tikv_embed_submit`]. TiKV still serves gRPC for remote clients, PD and
+//! Raft peers.
 //!
 //! The C declarations are in `include/tikv_embed.h`.
 
@@ -22,7 +18,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -56,7 +52,6 @@ static CALLBACKS_DISABLED: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT_ASYNC: AtomicUsize = AtomicUsize::new(0);
 
 const CALLBACK_GATE_SHARDS: usize = 64;
-const MAX_SYNC_WAIT_US: u64 = 60 * 60 * 1_000_000;
 
 #[repr(align(128))]
 struct AlignedCounter(AtomicUsize);
@@ -411,7 +406,7 @@ fn into_raw(buf: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
 }
 
 /// Compiled C ABI version. Checked by embedders via [`tikv_embed_abi_version`].
-pub const TIKV_EMBED_ABI_VERSION: u32 = 3;
+pub const TIKV_EMBED_ABI_VERSION: u32 = 4;
 
 /// Returns the compiled C ABI version (`TIKV_EMBED_ABI_VERSION`).
 #[unsafe(no_mangle)]
@@ -419,23 +414,23 @@ pub extern "C" fn tikv_embed_abi_version() -> u32 {
     TIKV_EMBED_ABI_VERSION
 }
 
-/// Completion callback of [`tikv_embed_submit`] for requests that did not
-/// finish within the synchronous wait: `token` identifies the request, `code`
-/// is `TIKV_EMBED_OK` (`resp` holds an encoded
-/// `BatchCommandsResponse.Response`) or `TIKV_EMBED_ERROR` (`resp` holds a
-/// UTF-8 error message). `resp` is borrowed only for the duration of the
-/// callback and freed by `tikv-embed` after the callback returns; the callee
-/// must copy any bytes it needs and must not pass `resp` to
-/// [`tikv_embed_free`]. It runs on a TiKV thread (or synchronously on the
-/// calling thread when `wait_us == 0` and the future resolves on its first
-/// poll) and must not block.
+/// Borrowed-buffer completion callback of [`tikv_embed_submit`] and
+/// [`tikv_embed_prewrite_submit`]: `token` identifies the request, `code` is
+/// `TIKV_EMBED_OK` (`resp` holds an encoded `BatchCommandsResponse.Response`),
+/// `TIKV_EMBED_PREWRITE_OK` (`resp` holds 64 bytes of 1PC commit metadata),
+/// `TIKV_EMBED_WOULD_BLOCK` (guaranteed-uncommitted 1PC fallback), or
+/// `TIKV_EMBED_ERROR` (`resp` holds a UTF-8 error message). `resp` is borrowed
+/// only for the duration of the callback and freed by `tikv-embed` after the
+/// callback returns; the callee must copy any bytes it needs and must not pass
+/// `resp` to [`tikv_embed_free`].
 pub type DoneFn = extern "C" fn(token: u64, code: i32, resp: *const u8, resp_len: usize);
 
-/// [`tikv_embed_submit`] returned before the response; the callback follows.
+/// [`tikv_embed_submit`] or [`tikv_embed_prewrite_submit`] returned before the
+/// response; the completion callback follows once.
 pub const TIKV_EMBED_PENDING: i32 = 7;
 
-/// [`tikv_embed_call_sync`] could not execute synchronously on the calling
-/// thread; the caller should fall back to [`tikv_embed_submit`].
+/// Synchronous fast path could not execute on the calling thread; the caller
+/// should fall back to [`tikv_embed_submit`].
 pub const TIKV_EMBED_WOULD_BLOCK: i32 = 8;
 
 /// [`tikv_embed_prewrite_submit`] encountered a
@@ -475,11 +470,13 @@ pub struct TikvEmbedCtx {
     pub api_version: i32,
     pub request_origin: i32,
     pub busy_threshold_ms: u32,
+    pub keyspace_id: u32,
     pub not_fill_cache: u8,
     pub sync_log: u8,
     pub record_time_stat: u8,
     pub record_scan_stat: u8,
     pub resolved_locks_len: u8,
+    pub has_keyspace_id: u8,
 }
 
 #[repr(C)]
@@ -497,11 +494,14 @@ pub struct TikvEmbedSyncMeta {
     pub locked_with_conflict_ts: u64,
     pub cache_last_version: u64,
     pub latest_buckets_version: u64,
+    pub cop_range_start_len: u32,
+    pub cop_range_end_len: u32,
     pub not_found: u8,
     pub key_result_type: u8,
     pub key_existence: u8,
     pub is_cache_hit: u8,
     pub can_be_cached: u8,
+    pub has_cop_range: u8,
 }
 
 unsafe fn checked_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
@@ -575,11 +575,13 @@ unsafe fn to_fast_context<'a>(
         api_version: c.api_version,
         request_origin: c.request_origin,
         busy_threshold_ms: c.busy_threshold_ms,
+        keyspace_id: c.keyspace_id,
         not_fill_cache: c.not_fill_cache != 0,
         sync_log: c.sync_log != 0,
         record_time_stat: c.record_time_stat != 0,
         record_scan_stat: c.record_scan_stat != 0,
         resolved_locks_len: c.resolved_locks_len,
+        has_keyspace_id: c.has_keyspace_id != 0,
         request_source,
         resource_group_name,
     })
@@ -629,92 +631,6 @@ fn complete(done: DoneFn, token: u64, code: i32, buf: Vec<u8>) {
         buf.as_ptr()
     };
     done(token, code, ptr, buf.len());
-}
-
-/// Tries to execute an encoded `BatchCommandsRequest.Request` synchronously on
-/// the calling thread without spawning onto TiKV thread pools.
-///
-/// If the encoded response (or error message) fits into `out_buf[..out_cap]`,
-/// it is written directly into `out_buf`, `*out_len` is set to its length, and
-/// `*heap_out` stays null (no [`tikv_embed_free`] call needed). Otherwise
-/// `*heap_out` receives a heap buffer of length `*out_len` to be released with
-/// [`tikv_embed_free`].
-///
-/// # Safety
-///
-/// `req` must point to `req_len` readable bytes during the call; if `out_cap`
-/// is non-zero `out_buf` must be writable for `out_cap` bytes; `out_len` and
-/// `heap_out` must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tikv_embed_call_sync(
-    req: *const u8,
-    req_len: usize,
-    out_buf: *mut u8,
-    out_cap: usize,
-    out_len: *mut usize,
-    heap_out: *mut *mut u8,
-) -> i32 {
-    if out_len.is_null() || heap_out.is_null() {
-        return TIKV_EMBED_BAD_REQUEST;
-    }
-    let _sync_guard = SyncActiveGuard::enter();
-    // SAFETY: checked non-null above; caller guarantees writability.
-    unsafe {
-        *out_len = 0;
-        *heap_out = std::ptr::null_mut();
-    }
-    if !local::is_ready() {
-        return TIKV_EMBED_UNAVAILABLE;
-    }
-    let Some(bytes) = (unsafe { checked_slice(req, req_len) }) else {
-        return TIKV_EMBED_BAD_REQUEST;
-    };
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut request = BatchCommandsRequestRequest::new();
-        if request.merge_from_bytes(bytes).is_err() {
-            return (TIKV_EMBED_BAD_REQUEST, None);
-        }
-        match local::try_call_sync(request) {
-            None => (TIKV_EMBED_WOULD_BLOCK, None),
-            Some(Ok(response)) => {
-                let size = response.compute_size() as usize;
-                if size <= out_cap && (size == 0 || !out_buf.is_null()) {
-                    if size > 0 {
-                        // SAFETY: caller guarantees `out_buf` is writable for `out_cap >= size`
-                        // bytes.
-                        let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, size) };
-                        let mut cos = protobuf::CodedOutputStream::bytes(dst);
-                        if let Err(e) = response.write_to_with_cached_sizes(&mut cos) {
-                            return (
-                                TIKV_EMBED_ERROR,
-                                Some(format!("encode response: {e}").into_bytes()),
-                            );
-                        }
-                    }
-                    unsafe {
-                        *out_len = size;
-                    }
-                    return (TIKV_EMBED_OK, None);
-                }
-                match response.write_to_bytes() {
-                    Ok(buf) => (TIKV_EMBED_OK, Some(buf)),
-                    Err(e) => (
-                        TIKV_EMBED_ERROR,
-                        Some(format!("encode response: {e}").into_bytes()),
-                    ),
-                }
-            }
-            Some(Err(e)) => (TIKV_EMBED_ERROR, Some(e.to_string().into_bytes())),
-        }
-    }));
-    let (code, buf_opt) = match res {
-        Ok(pair) => pair,
-        Err(_) => (TIKV_EMBED_ERROR, Some(b"local request panicked".to_vec())),
-    };
-    if let Some(buf) = buf_opt {
-        unsafe { write_value_out(buf, out_buf, out_cap, out_len, heap_out) };
-    }
-    code
 }
 
 /// Zero-protobuf synchronous point `Get` on the calling thread.
@@ -1580,9 +1496,77 @@ pub unsafe extern "C" fn tikv_embed_cop_sync(
         };
         match local::try_cop_sync_fast(fast_req) {
             None => TIKV_EMBED_WOULD_BLOCK,
-            Some(Ok(resp)) => {
+            Some(Ok(mut resp)) => {
+                let (has_cop_range, cop_range_start_len, cop_range_end_len) =
+                    if let Some((start, end)) = resp.range.take() {
+                        let Ok(slen) = u32::try_from(start.len()) else {
+                            return TIKV_EMBED_WOULD_BLOCK;
+                        };
+                        let Ok(elen) = u32::try_from(end.len()) else {
+                            return TIKV_EMBED_WOULD_BLOCK;
+                        };
+                        let Some(total_len) = resp
+                            .data
+                            .len()
+                            .checked_add(start.len())
+                            .and_then(|n| n.checked_add(end.len()))
+                        else {
+                            return TIKV_EMBED_WOULD_BLOCK;
+                        };
+                        if total_len > i32::MAX as usize {
+                            return TIKV_EMBED_WOULD_BLOCK;
+                        }
+                        if total_len <= out_cap && (total_len == 0 || !out_buf.is_null()) {
+                            let mut off = 0usize;
+                            if !resp.data.is_empty() {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        resp.data.as_ptr(),
+                                        out_buf,
+                                        resp.data.len(),
+                                    );
+                                }
+                                off += resp.data.len();
+                            }
+                            if !start.is_empty() {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        start.as_ptr(),
+                                        out_buf.add(off),
+                                        start.len(),
+                                    );
+                                }
+                                off += start.len();
+                            }
+                            if !end.is_empty() {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        end.as_ptr(),
+                                        out_buf.add(off),
+                                        end.len(),
+                                    );
+                                }
+                            }
+                            unsafe {
+                                *out_len = total_len;
+                            }
+                        } else {
+                            resp.data.reserve_exact(start.len() + end.len());
+                            resp.data.extend_from_slice(&start);
+                            resp.data.extend_from_slice(&end);
+                            into_raw(resp.data, heap_out, out_len);
+                        }
+                        (1u8, slen, elen)
+                    } else {
+                        if resp.data.len() > i32::MAX as usize {
+                            return TIKV_EMBED_WOULD_BLOCK;
+                        }
+                        unsafe {
+                            write_value_out(resp.data, out_buf, out_cap, out_len, heap_out);
+                        }
+                        (0u8, 0u32, 0u32)
+                    };
                 unsafe {
-                    write_value_out(resp.data, out_buf, out_cap, out_len, heap_out);
                     *meta_out = TikvEmbedSyncMeta {
                         total_rpc_wall_time_ns: resp.total_rpc_wall_time_ns,
                         process_wall_time_ns: resp.process_wall_time_ns,
@@ -1594,8 +1578,11 @@ pub unsafe extern "C" fn tikv_embed_cop_sync(
                         processed_versions_size: resp.processed_versions_size,
                         cache_last_version: resp.cache_last_version,
                         latest_buckets_version: resp.latest_buckets_version,
+                        cop_range_start_len,
+                        cop_range_end_len,
                         is_cache_hit: if resp.is_cache_hit { 1 } else { 0 },
                         can_be_cached: if resp.can_be_cached { 1 } else { 0 },
+                        has_cop_range,
                         ..Default::default()
                     };
                 }
@@ -1629,17 +1616,6 @@ pub unsafe extern "C" fn tikv_embed_cop_sync(
             TIKV_EMBED_ERROR
         }
     }
-}
-
-enum PrewriteSlot {
-    Waiting,
-    Done(Option<local::FastPrewriteResponse>),
-    Detached,
-}
-
-struct PrewriteRendezvous {
-    slot: Mutex<PrewriteSlot>,
-    cv: Condvar,
 }
 
 fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewriteResponse>) {
@@ -1686,25 +1662,6 @@ fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewr
             let msg = b"embedded 1pc prewrite aborted after proposal";
             done(token, TIKV_EMBED_ERROR, msg.as_ptr(), msg.len());
         }
-    }
-}
-
-fn deliver_prewrite_rv(
-    rv: &Arc<PrewriteRendezvous>,
-    done: DoneFn,
-    token: u64,
-    res: Option<local::FastPrewriteResponse>,
-) {
-    let Ok(mut slot) = rv.slot.lock() else {
-        return;
-    };
-    if matches!(*slot, PrewriteSlot::Detached) {
-        drop(slot);
-        complete_prewrite_done(done, token, res);
-    } else {
-        *slot = PrewriteSlot::Done(res);
-        drop(slot);
-        rv.cv.notify_one();
     }
 }
 
@@ -1828,24 +1785,10 @@ unsafe fn write_prewrite_response_sync(
     }
 }
 
-/// Non-blocking zero-protobuf optimistic 1PC `Prewrite` with optional bounded
-/// synchronous wait (`wait_us` microseconds). Runs latch acquire, local
-/// snapshot, MVCC processing, and Raft proposal submission synchronously on
-/// the calling thread.
-///
-/// When Raft commits (or finishes) after returning `TIKV_EMBED_PENDING`, the
-/// completion callback installed via [`tikv_embed_set_done_v2`] is invoked
-/// exactly once with `token`:
-/// * `TIKV_EMBED_PREWRITE_OK`: `resp` holds 64 bytes (`8 × u64 LE`:
-///   `commit_ts`, `total_rpc_wall_time_ns`, `process_wall_time_ns`,
-///   `wait_wall_time_ns`, `get_snapshot_nanos`, `total_versions`,
-///   `processed_versions`, `processed_versions_size`).
-/// * `TIKV_EMBED_WOULD_BLOCK`: deterministic pre-commit failure (nothing was
-///   committed); caller should fall back to standard async `Prewrite` (when
-///   `expected_prev_commit_ts == 0`) or re-verify the key first.
-///
-/// If this function returns anything other than `TIKV_EMBED_PENDING`, the
-/// completion callback is NOT called.
+/// Non-blocking zero-protobuf optimistic 1PC `Prewrite`. Runs latch acquire,
+/// local snapshot, MVCC processing, and Raft proposal submission synchronously
+/// on the calling thread, then delivers Raft commit/apply completion via
+/// [`tikv_embed_set_done_v2`].
 ///
 /// # Safety
 ///
@@ -1855,7 +1798,6 @@ unsafe fn write_prewrite_response_sync(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tikv_embed_prewrite_submit(
     token: u64,
-    wait_us: u64,
     ctx: *const TikvEmbedCtx,
     request_source: *const u8,
     request_source_len: usize,
@@ -1985,63 +1927,13 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
             assertion_level,
             skip_constraint_check: skip_constraint_check != 0,
         };
-        if wait_us == 0 {
-            IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
-            let guard = AsyncGuard;
-            let completed = Arc::new(AtomicBool::new(false));
-            let completed_cb = completed.clone();
-            let on_done = Box::new(move |res: Option<local::FastPrewriteResponse>| {
-                if !completed_cb.swap(true, Ordering::AcqRel) {
-                    complete_prewrite_done(done, token, res);
-                }
-            });
-            return match local::try_prewrite_submit_fast(fast_req, on_done) {
-                local::FastPrewriteSubmit::Pending(fut) => {
-                    poll_future_notify(async move {
-                        let _guard = guard;
-                        let _fallback = PrewritePanicFallback {
-                            completed,
-                            on_panic: Some(Box::new(move |res| {
-                                complete_prewrite_done(done, token, res);
-                            })),
-                        };
-                        let _ = AssertUnwindSafe(fut).catch_unwind().await;
-                    });
-                    TIKV_EMBED_PENDING
-                }
-                local::FastPrewriteSubmit::Fallback => TIKV_EMBED_WOULD_BLOCK,
-                local::FastPrewriteSubmit::Immediate(Ok(resp)) => unsafe {
-                    write_prewrite_response_sync(
-                        resp, out_buf, out_cap, out_len, heap_out, meta_out,
-                    )
-                },
-                local::FastPrewriteSubmit::Immediate(Err(e)) => {
-                    unsafe {
-                        write_value_out(
-                            e.to_string().into_bytes(),
-                            out_buf,
-                            out_cap,
-                            out_len,
-                            heap_out,
-                        );
-                    }
-                    TIKV_EMBED_ERROR
-                }
-            };
-        }
-        let rv = Arc::new(PrewriteRendezvous {
-            slot: Mutex::new(PrewriteSlot::Waiting),
-            cv: Condvar::new(),
-        });
-        let rv2 = rv.clone();
-        let rv3 = rv.clone();
         IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
         let guard = AsyncGuard;
         let completed = Arc::new(AtomicBool::new(false));
         let completed_cb = completed.clone();
         let on_done = Box::new(move |res: Option<local::FastPrewriteResponse>| {
             if !completed_cb.swap(true, Ordering::AcqRel) {
-                deliver_prewrite_rv(&rv2, done, token, res);
+                complete_prewrite_done(done, token, res);
             }
         });
         match local::try_prewrite_submit_fast(fast_req, on_done) {
@@ -2051,75 +1943,12 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                     let _fallback = PrewritePanicFallback {
                         completed,
                         on_panic: Some(Box::new(move |res| {
-                            deliver_prewrite_rv(&rv3, done, token, res);
+                            complete_prewrite_done(done, token, res);
                         })),
                     };
                     let _ = AssertUnwindSafe(fut).catch_unwind().await;
                 });
-                let deadline =
-                    Instant::now().checked_add(Duration::from_micros(wait_us.min(MAX_SYNC_WAIT_US)));
-                let Ok(mut slot) = rv.slot.lock() else {
-                    return TIKV_EMBED_ERROR;
-                };
-                loop {
-                    if matches!(*slot, PrewriteSlot::Done(_)) {
-                        let PrewriteSlot::Done(res) =
-                            std::mem::replace(&mut *slot, PrewriteSlot::Detached)
-                        else {
-                            unreachable!()
-                        };
-                        drop(slot);
-                        return match res {
-                            Some(resp)
-                                if matches!(
-                                    resp.outcome,
-                                    local::FastPrewriteOutcome::WriteConflict { .. }
-                                ) =>
-                            {
-                                unsafe {
-                                    write_value_out(
-                                        b"unexpected async write conflict after proposal".to_vec(),
-                                        out_buf,
-                                        out_cap,
-                                        out_len,
-                                        heap_out,
-                                    );
-                                }
-                                TIKV_EMBED_ERROR
-                            }
-                            Some(resp) => unsafe {
-                                write_prewrite_response_sync(
-                                    resp, out_buf, out_cap, out_len, heap_out, meta_out,
-                                )
-                            },
-                            None => {
-                                unsafe {
-                                    write_value_out(
-                                        b"embedded 1pc prewrite aborted after proposal".to_vec(),
-                                        out_buf,
-                                        out_cap,
-                                        out_len,
-                                        heap_out,
-                                    );
-                                }
-                                TIKV_EMBED_ERROR
-                            }
-                        };
-                    }
-                    let Some(deadline) = deadline else {
-                        *slot = PrewriteSlot::Detached;
-                        return TIKV_EMBED_PENDING;
-                    };
-                    let now = Instant::now();
-                    if now >= deadline {
-                        *slot = PrewriteSlot::Detached;
-                        return TIKV_EMBED_PENDING;
-                    }
-                    slot = match rv.cv.wait_timeout(slot, deadline - now) {
-                        Ok((g, _)) => g,
-                        Err(_) => return TIKV_EMBED_ERROR,
-                    };
-                }
+                TIKV_EMBED_PENDING
             }
             local::FastPrewriteSubmit::Fallback => TIKV_EMBED_WOULD_BLOCK,
             local::FastPrewriteSubmit::Immediate(Ok(resp)) => unsafe {
@@ -2155,49 +1984,27 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
     }
 }
 
-/// Where the response of one request goes: to the submitting thread while it
-/// waits, to the callback once it stopped waiting.
-enum Slot {
-    Waiting,
-    Done(i32, Vec<u8>),
-    Detached,
-}
-
-struct Rendezvous {
-    slot: Mutex<Slot>,
-    cv: Condvar,
-}
-
-/// Starts one encoded `BatchCommandsRequest.Request` on the local store and
-/// waits at most `wait_us` microseconds for it.
+/// Asynchronously dispatches one encoded `BatchCommandsRequest.Request` to the
+/// local store.
 ///
-/// * `TIKV_EMBED_OK` / `TIKV_EMBED_ERROR`: the request finished within the
-///   wait; `*resp` holds the response or an error message (release it with
-///   [`tikv_embed_free`]). The callback is not called.
-/// * `TIKV_EMBED_PENDING`: the request is still running; the callback installed
-///   by [`tikv_embed_set_done`] is called exactly once with `token`.
+/// * `TIKV_EMBED_PENDING`: the request is accepted and running; the callback
+///   installed by [`tikv_embed_set_done_v2`] is called exactly once with
+///   `token`.
 /// * `TIKV_EMBED_UNAVAILABLE` (use gRPC; also before a callback is installed)
-///   or `TIKV_EMBED_BAD_REQUEST` (the request does not decode): not accepted.
-///
-/// Short requests thus cost one thread wake-up, as a blocking call; long ones
-/// (lock waits, large scans) hold the caller's thread for at most `wait_us`.
-/// The response future is completed on the TiKV thread that wakes it.
+///   or `TIKV_EMBED_BAD_REQUEST` (the request does not decode): not accepted,
+///   no callback.
 ///
 /// # Safety
 ///
-/// `req` must point to `req_len` readable bytes during the call; `resp` and
-/// `resp_len` must be writable.
+/// `req` must point to `req_len` readable bytes during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tikv_embed_submit(
     req: *const u8,
     req_len: usize,
     token: u64,
-    wait_us: u64,
-    resp: *mut *mut u8,
-    resp_len: *mut usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        tikv_embed_submit_inner(req, req_len, token, wait_us, resp, resp_len)
+        tikv_embed_submit_inner(req, req_len, token)
     }))
     .unwrap_or(TIKV_EMBED_ERROR)
 }
@@ -2206,19 +2013,8 @@ unsafe fn tikv_embed_submit_inner(
     req: *const u8,
     req_len: usize,
     token: u64,
-    wait_us: u64,
-    resp: *mut *mut u8,
-    resp_len: *mut usize,
 ) -> i32 {
-    if resp.is_null() || resp_len.is_null() {
-        return TIKV_EMBED_BAD_REQUEST;
-    }
     let _sync_guard = SyncActiveGuard::enter();
-    // SAFETY: checked non-null above; caller guarantees writability.
-    unsafe {
-        *resp = std::ptr::null_mut();
-        *resp_len = 0;
-    }
     let Some(&done) = DONE.get() else {
         return TIKV_EMBED_UNAVAILABLE;
     };
@@ -2242,65 +2038,14 @@ unsafe fn tikv_embed_submit_inner(
         Ok(None) => return TIKV_EMBED_UNAVAILABLE,
         Err(_) => return TIKV_EMBED_ERROR,
     };
-    if wait_us == 0 {
-        poll_future_notify(async move {
-            let _guard = guard;
-            let res = AssertUnwindSafe(fut).catch_unwind().await;
-            let (code, buf) = catch_unwind(AssertUnwindSafe(|| encode_response_checked(res)))
-                .unwrap_or_else(|_| (TIKV_EMBED_ERROR, b"encode response panicked".to_vec()));
-            complete(done, token, code, buf);
-        });
-        return TIKV_EMBED_PENDING;
-    }
-    let rv = Arc::new(Rendezvous {
-        slot: Mutex::new(Slot::Waiting),
-        cv: Condvar::new(),
-    });
-    let rv2 = rv.clone();
     poll_future_notify(async move {
         let _guard = guard;
         let res = AssertUnwindSafe(fut).catch_unwind().await;
         let (code, buf) = catch_unwind(AssertUnwindSafe(|| encode_response_checked(res)))
             .unwrap_or_else(|_| (TIKV_EMBED_ERROR, b"encode response panicked".to_vec()));
-        let Ok(mut slot) = rv2.slot.lock() else {
-            return;
-        };
-        if matches!(*slot, Slot::Detached) {
-            drop(slot);
-            complete(done, token, code, buf);
-        } else {
-            *slot = Slot::Done(code, buf);
-            drop(slot);
-            rv2.cv.notify_one();
-        }
+        complete(done, token, code, buf);
     });
-    let deadline =
-        Instant::now().checked_add(Duration::from_micros(wait_us.min(MAX_SYNC_WAIT_US)));
-    let Ok(mut slot) = rv.slot.lock() else {
-        return TIKV_EMBED_ERROR;
-    };
-    loop {
-        if let Slot::Done(..) = *slot {
-            let Slot::Done(code, buf) = std::mem::replace(&mut *slot, Slot::Detached) else {
-                unreachable!()
-            };
-            into_raw(buf, resp, resp_len);
-            return code;
-        }
-        let Some(deadline) = deadline else {
-            *slot = Slot::Detached;
-            return TIKV_EMBED_PENDING;
-        };
-        let now = Instant::now();
-        if now >= deadline {
-            *slot = Slot::Detached;
-            return TIKV_EMBED_PENDING;
-        }
-        slot = match rv.cv.wait_timeout(slot, deadline - now) {
-            Ok((g, _)) => g,
-            Err(_) => return TIKV_EMBED_ERROR,
-        };
-    }
+    TIKV_EMBED_PENDING
 }
 
 /// Writes the local store's health feedback, an encoded
@@ -2357,9 +2102,9 @@ unsafe fn tikv_embed_health_feedback_inner(
     TIKV_EMBED_OK
 }
 
-/// Releases a heap buffer returned via `*resp` from [`tikv_embed_submit`],
-/// `*heap_out` from `tikv_embed_*_sync`, or `*out` from
-/// [`tikv_embed_health_feedback`]. Do NOT pass buffers borrowed in [`DoneFn`].
+/// Releases a heap buffer returned via `*heap_out` from `tikv_embed_*_sync` or
+/// `*out` from [`tikv_embed_health_feedback`]. Do NOT pass buffers borrowed in
+/// [`DoneFn`].
 ///
 /// # Safety
 ///
@@ -2503,32 +2248,16 @@ mod tests {
             .boxed()
         }
 
-        fn try_call_sync(
-            &mut self,
-            req: BatchCommandsRequestRequest,
-        ) -> Option<Result<BatchCommandsResponseResponse, Error>> {
-            if !req.has_get() {
-                return None;
-            }
-            let key = req.get_get().get_key();
-            if key == b"block" {
-                return None;
-            }
-            let mut resp = BatchCommandsResponseResponse::default();
-            if key == b"big" {
-                resp.mut_get().set_value(vec![b'x'; 256]);
-            } else {
-                resp.mut_get().set_value(b"sync-v".to_vec());
-            }
-            Some(Ok(resp))
-        }
-
         fn try_get_sync_fast(
             &mut self,
             req: local::FastGetRequest<'_>,
         ) -> Option<Result<local::FastGetResponse, Error>> {
             if req.key == b"block" {
                 return None;
+            }
+            if req.ctx.has_keyspace_id {
+                assert_eq!(req.ctx.api_version, 2);
+                assert_eq!(req.ctx.keyspace_id, 42);
             }
             let value = match req.key {
                 b"missing" => None,
@@ -2667,8 +2396,14 @@ mod tests {
                 out.extend_from_slice(&(req.ranges.len() as u8).to_string().into_bytes());
                 out
             };
+            let range = if req.paging_size > 0 {
+                Some((b"next_s".to_vec(), b"next_e".to_vec()))
+            } else {
+                None
+            };
             Some(Ok(local::FastCopResponse {
                 data,
+                range,
                 is_cache_hit: req.is_cache_enabled,
                 can_be_cached: true,
                 cache_last_version: 55,
@@ -2824,24 +2559,8 @@ mod tests {
             r.mut_get().set_key(b"k".to_vec());
             r.write_to_bytes().unwrap()
         };
-        let submit = |bytes: &[u8], token: u64, wait_us: u64| -> (i32, Vec<u8>) {
-            let (mut out, mut len) = (std::ptr::null_mut(), 0);
-            let rc = unsafe {
-                tikv_embed_submit(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    token,
-                    wait_us,
-                    &mut out,
-                    &mut len,
-                )
-            };
-            let mut data = Vec::new();
-            if !out.is_null() {
-                data = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
-                unsafe { tikv_embed_free(out, len) };
-            }
-            (rc, data)
+        let submit = |bytes: &[u8], token: u64| -> i32 {
+            unsafe { tikv_embed_submit(bytes.as_ptr(), bytes.len(), token) }
         };
         assert_eq!(tikv_embed_abi_version(), TIKV_EMBED_ABI_VERSION);
         // Invalid --labels / --capacity must return BAD_REQUEST (never abort across extern "C")
@@ -2861,27 +2580,22 @@ mod tests {
         // Null callback pointer is safely ignored.
         tikv_embed_set_done_v2(None);
         // No callback installed yet: not accepted.
-        assert_eq!(submit(&req, 1, 0).0, TIKV_EMBED_UNAVAILABLE);
+        assert_eq!(submit(&req, 1), TIKV_EMBED_UNAVAILABLE);
         tikv_embed_set_done_v2(Some(record));
         // Not ready: not accepted.
-        assert_eq!(submit(&req, 2, 0).0, TIKV_EMBED_UNAVAILABLE);
+        assert_eq!(submit(&req, 2), TIKV_EMBED_UNAVAILABLE);
 
         local::enable_embedded();
         local::register(9, Box::new(Echo));
         local::set_ready(true);
         let garbage = [0xffu8; 4];
-        assert_eq!(submit(&garbage, 3, 0).0, TIKV_EMBED_BAD_REQUEST);
+        assert_eq!(submit(&garbage, 3), TIKV_EMBED_BAD_REQUEST);
 
-        // Answered within the wait: synchronous, no callback.
-        let (rc, data) = submit(&req, 4, 5_000_000);
-        assert_eq!(rc, TIKV_EMBED_OK);
-        let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&data).unwrap();
-        assert_eq!(resp.get_get().get_value(), b"v");
-
-        // Not answered within the wait: the callback follows once.
+        // Asynchronous submission returns PENDING immediately and invokes the callback once.
+        DONE_CALLS.lock().unwrap().clear();
         let start = Instant::now();
         for token in 10..20 {
-            assert_eq!(submit(&req, token, 100).0, TIKV_EMBED_PENDING);
+            assert_eq!(submit(&req, token), TIKV_EMBED_PENDING);
         }
         assert!(
             start.elapsed() < Duration::from_millis(20),
@@ -2903,101 +2617,7 @@ mod tests {
         }
         drop(done);
 
-        // Synchronous in-thread fast path: small response written directly into caller
-        // buffer.
-        {
-            let mut buf = [0u8; 64];
-            let mut out_len = 0usize;
-            let mut heap_out = std::ptr::null_mut();
-            let rc = unsafe {
-                tikv_embed_call_sync(
-                    req.as_ptr(),
-                    req.len(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut out_len,
-                    &mut heap_out,
-                )
-            };
-            assert_eq!(rc, TIKV_EMBED_OK);
-            assert!(heap_out.is_null());
-            let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&buf[..out_len])
-                .unwrap();
-            assert_eq!(resp.get_get().get_value(), b"sync-v");
-        }
-
-        // Synchronous in-thread fast path: larger response falls back to heap_out.
-        {
-            let big_req = {
-                let mut r = BatchCommandsRequestRequest::default();
-                r.mut_get().set_key(b"big".to_vec());
-                r.write_to_bytes().unwrap()
-            };
-            let mut buf = [0u8; 16];
-            let mut out_len = 0usize;
-            let mut heap_out = std::ptr::null_mut();
-            let rc = unsafe {
-                tikv_embed_call_sync(
-                    big_req.as_ptr(),
-                    big_req.len(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut out_len,
-                    &mut heap_out,
-                )
-            };
-            assert_eq!(rc, TIKV_EMBED_OK);
-            assert!(!heap_out.is_null());
-            let data = unsafe { std::slice::from_raw_parts(heap_out, out_len) }.to_vec();
-            unsafe { tikv_embed_free(heap_out, out_len) };
-            let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&data).unwrap();
-            assert_eq!(resp.get_get().get_value(), vec![b'x'; 256]);
-        }
-
-        // Synchronous in-thread fast path returns WOULD_BLOCK when service declines.
-        {
-            let block_req = {
-                let mut r = BatchCommandsRequestRequest::default();
-                r.mut_get().set_key(b"block".to_vec());
-                r.write_to_bytes().unwrap()
-            };
-            let mut buf = [0u8; 64];
-            let mut out_len = 0usize;
-            let mut heap_out = std::ptr::null_mut();
-            let rc = unsafe {
-                tikv_embed_call_sync(
-                    block_req.as_ptr(),
-                    block_req.len(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut out_len,
-                    &mut heap_out,
-                )
-            };
-            assert_eq!(rc, TIKV_EMBED_WOULD_BLOCK);
-            assert!(heap_out.is_null());
-            assert_eq!(out_len, 0);
-        }
-
-        // Zero-wait async submit bypasses Rendezvous and delivers via callback.
-        {
-            DONE_CALLS.lock().unwrap().clear();
-            assert_eq!(submit(&req, 99, 0).0, TIKV_EMBED_PENDING);
-            let mut done = DONE_CALLS.lock().unwrap();
-            while done.is_empty() {
-                let (d, timeout) = DONE_CV.wait_timeout(done, Duration::from_secs(5)).unwrap();
-                assert!(!timeout.timed_out(), "zero-wait callback missing");
-                done = d;
-            }
-            assert_eq!(done.len(), 1);
-            assert_eq!(done[0].0, 99);
-            assert_eq!(done[0].1, TIKV_EMBED_OK);
-            let resp =
-                protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&done[0].2).unwrap();
-            assert_eq!(resp.get_get().get_value(), b"v");
-        }
-
-        // Zero-protobuf fast Get ABI: hit (inline), missing, heap overflow, and
+        // Zero-protobuf fast Get ABI (V1 & V2): hit (inline), missing, heap overflow, and
         // WOULD_BLOCK.
         {
             let c_ctx = TikvEmbedCtx {
@@ -3021,11 +2641,13 @@ mod tests {
                 api_version: 0,
                 request_origin: 1,
                 busy_threshold_ms: 0,
+                keyspace_id: 0,
                 not_fill_cache: 0,
                 sync_log: 0,
                 record_time_stat: 1,
                 record_scan_stat: 1,
                 resolved_locks_len: 1,
+                has_keyspace_id: 0,
             };
             let src = b"external_test";
             let rg = b"default";
@@ -3056,6 +2678,31 @@ mod tests {
             assert_eq!(meta.not_found, 0);
             assert_eq!(meta.commit_ts, 42);
             assert_eq!(meta.processed_versions, 1);
+            assert_eq!(&buf[..out_len], b"fast-v");
+
+            let mut v2_ctx = c_ctx;
+            v2_ctx.api_version = 2;
+            v2_ctx.has_keyspace_id = 1;
+            v2_ctx.keyspace_id = 42;
+            let rc = unsafe {
+                tikv_embed_get_sync(
+                    &v2_ctx,
+                    src.as_ptr(),
+                    src.len(),
+                    rg.as_ptr(),
+                    rg.len(),
+                    b"k".as_ptr(),
+                    1,
+                    100,
+                    1,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut out_len,
+                    &mut heap_out,
+                    &mut meta,
+                )
+            };
+            assert_eq!(rc, TIKV_EMBED_OK);
             assert_eq!(&buf[..out_len], b"fast-v");
 
             let rc = unsafe {
@@ -3447,11 +3094,81 @@ mod tests {
             assert_eq!(rc, TIKV_EMBED_OK);
             assert!(heap_out.is_null());
             assert_eq!(&bg_buf[..out_len], b"cop:dag:2");
+            assert_eq!(meta.has_cop_range, 0);
             assert_eq!(meta.is_cache_hit, 1);
             assert_eq!(meta.can_be_cached, 1);
             assert_eq!(meta.cache_last_version, 55);
             assert_eq!(meta.latest_buckets_version, 8);
             assert_eq!(meta.kv_read_wall_time_ns, 900);
+
+            // Paged Coprocessor inline and heap overflow.
+            let rc = unsafe {
+                tikv_embed_cop_sync(
+                    &c_ctx,
+                    src.as_ptr(),
+                    src.len(),
+                    rg.as_ptr(),
+                    rg.len(),
+                    103,
+                    b"dag".as_ptr(),
+                    3,
+                    ranges.as_ptr(),
+                    ranges.len(),
+                    2,
+                    100,
+                    1,
+                    0,
+                    128,
+                    0,
+                    0,
+                    bg_buf.as_mut_ptr(),
+                    bg_buf.len(),
+                    &mut out_len,
+                    &mut heap_out,
+                    &mut meta,
+                )
+            };
+            assert_eq!(rc, TIKV_EMBED_OK);
+            assert!(heap_out.is_null());
+            assert_eq!(meta.has_cop_range, 1);
+            assert_eq!(meta.cop_range_start_len, 6);
+            assert_eq!(meta.cop_range_end_len, 6);
+            assert_eq!(&bg_buf[..out_len], b"cop:dag:2next_snext_e");
+
+            let rc = unsafe {
+                tikv_embed_cop_sync(
+                    &c_ctx,
+                    src.as_ptr(),
+                    src.len(),
+                    rg.as_ptr(),
+                    rg.len(),
+                    103,
+                    b"big".as_ptr(),
+                    3,
+                    ranges.as_ptr(),
+                    ranges.len(),
+                    2,
+                    100,
+                    1,
+                    0,
+                    128,
+                    0,
+                    0,
+                    bg_buf.as_mut_ptr(),
+                    bg_buf.len(),
+                    &mut out_len,
+                    &mut heap_out,
+                    &mut meta,
+                )
+            };
+            assert_eq!(rc, TIKV_EMBED_OK);
+            assert!(!heap_out.is_null());
+            assert_eq!(meta.has_cop_range, 1);
+            assert_eq!(out_len, 256 + 12);
+            let heap_slice = unsafe { std::slice::from_raw_parts(heap_out, out_len) };
+            assert_eq!(&heap_slice[256..], b"next_snext_e");
+            unsafe { tikv_embed_free(heap_out, out_len) };
+            heap_out = std::ptr::null_mut();
 
             // FFI safety validation checks: null outputs, (NULL, >0) inputs,
             // excessive key_count/range_count, trailing garbage, resolved_locks_len > 4.
@@ -3643,22 +3360,10 @@ mod tests {
             );
 
             // Oversized req_len (> isize::MAX) returns BAD_REQUEST safely.
-            {
-                let (mut out_p, mut out_l) = (std::ptr::null_mut(), 0usize);
-                assert_eq!(
-                    unsafe {
-                        tikv_embed_submit(
-                            req.as_ptr(),
-                            (isize::MAX as usize) + 1,
-                            9000,
-                            1000,
-                            &mut out_p,
-                            &mut out_l,
-                        )
-                    },
-                    TIKV_EMBED_BAD_REQUEST
-                );
-            }
+            assert_eq!(
+                unsafe { tikv_embed_submit(req.as_ptr(), (isize::MAX as usize) + 1, 9000) },
+                TIKV_EMBED_BAD_REQUEST
+            );
 
             let pack_mut = |k: &[u8], v: &[u8]| -> Vec<u8> {
                 let mut m = Vec::with_capacity(16 + k.len() + v.len());
@@ -3690,7 +3395,6 @@ mod tests {
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9001,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3724,7 +3428,6 @@ mod tests {
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9002,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3759,7 +3462,6 @@ mod tests {
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9003,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3797,7 +3499,6 @@ mod tests {
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9004,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3834,7 +3535,6 @@ mod tests {
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9005,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3866,45 +3566,6 @@ mod tests {
             assert_eq!(code, TIKV_EMBED_PREWRITE_OK);
             assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 13);
 
-            // Sync wait with WriteError (and overflowing wait_us clamped) returns TIKV_EMBED_ERROR.
-            assert_eq!(
-                unsafe {
-                    tikv_embed_prewrite_submit(
-                        9006,
-                        u64::MAX,
-                        &c_ctx,
-                        src.as_ptr(),
-                        src.len(),
-                        rg.as_ptr(),
-                        rg.len(),
-                        m_err.as_ptr(),
-                        m_err.len(),
-                        1,
-                        b"write_err".as_ptr(),
-                        9,
-                        10,
-                        3000,
-                        1,
-                        11,
-                        20,
-                        0,
-                        0,
-                        0,
-                        bg_buf.as_mut_ptr(),
-                        bg_buf.len(),
-                        &mut out_len,
-                        &mut heap_out,
-                        &mut meta,
-                    )
-                },
-                TIKV_EMBED_ERROR
-            );
-            assert!(
-                std::str::from_utf8(&bg_buf[..out_len])
-                    .unwrap()
-                    .contains("stale command")
-            );
-
             // R-07: `disable_and_drain_callbacks` honors its deadline instead of
             // tight-spinning forever when an active callback guard is held, then
             // drains cleanly once released.
@@ -3922,14 +3583,12 @@ mod tests {
             CALLBACKS_DISABLED.store(false, Ordering::SeqCst);
 
             // C-01: Guaranteed-uncommitted `FastPrewriteOutcome::Fallback` must
-            // map to `TIKV_EMBED_WOULD_BLOCK` across both async callback and
-            // sync wait.
+            // map to `TIKV_EMBED_WOULD_BLOCK` via async callback.
             let m_epoch = pack_mut(b"epoch_fallback", b"v1");
             assert_eq!(
                 unsafe {
                     tikv_embed_prewrite_submit(
                         9007,
-                        0,
                         &c_ctx,
                         src.as_ptr(),
                         src.len(),
@@ -3961,39 +3620,6 @@ mod tests {
             assert_eq!(code, TIKV_EMBED_WOULD_BLOCK);
             assert!(data.is_empty());
 
-            assert_eq!(
-                unsafe {
-                    tikv_embed_prewrite_submit(
-                        9008,
-                        50_000,
-                        &c_ctx,
-                        src.as_ptr(),
-                        src.len(),
-                        rg.as_ptr(),
-                        rg.len(),
-                        m_epoch.as_ptr(),
-                        m_epoch.len(),
-                        1,
-                        b"epoch_fallback".as_ptr(),
-                        14,
-                        10,
-                        3000,
-                        1,
-                        11,
-                        20,
-                        0,
-                        0,
-                        0,
-                        bg_buf.as_mut_ptr(),
-                        bg_buf.len(),
-                        &mut out_len,
-                        &mut heap_out,
-                        &mut meta,
-                    )
-                },
-                TIKV_EMBED_WOULD_BLOCK
-            );
-
             // C-02: `tikv_embed_stop` must return `TIKV_EMBED_TIMEOUT` if an
             // in-flight sync FFI guard has not exited within `timeout_ms`.
             let sync_held = SyncActiveGuard::enter();
@@ -4016,10 +3642,19 @@ mod tests {
         );
         // Huge wait timeouts must not overflow Instant::now() + Duration.
         assert_eq!(tikv_embed_wait_ready(u64::MAX), TIKV_EMBED_OK);
-        let (rc, data) = submit(&req, 42, u64::MAX);
-        assert_eq!(rc, TIKV_EMBED_OK);
-        let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&data).unwrap();
+        DONE_CALLS.lock().unwrap().clear();
+        assert_eq!(submit(&req, 42), TIKV_EMBED_PENDING);
+        let mut done = DONE_CALLS.lock().unwrap();
+        while done.is_empty() {
+            let (d, timeout) = DONE_CV.wait_timeout(done, Duration::from_secs(5)).unwrap();
+            assert!(!timeout.timed_out(), "callback 42 missing");
+            done = d;
+        }
+        assert_eq!(done[0].0, 42);
+        assert_eq!(done[0].1, TIKV_EMBED_OK);
+        let resp = protobuf::parse_from_bytes::<BatchCommandsResponseResponse>(&done[0].2).unwrap();
         assert_eq!(resp.get_get().get_value(), b"v");
+        drop(done);
         local::unregister();
     }
 }
