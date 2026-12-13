@@ -1035,8 +1035,6 @@ impl<E: Engine> Endpoint<E> {
         })
     }
 
-    /// Tries to execute a single-region unary DAG coprocessor request
-    /// synchronously on the calling thread using leader-lease local snapshot,
     /// Executes a single-region unary DAG Coprocessor request (including paged
     /// requests) synchronously on the calling thread using leader-lease local
     /// read, without outer protobuf decoding/encoding. Returns `None` on any
