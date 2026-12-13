@@ -1432,307 +1432,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         Box::new(self.clone())
     }
 
-    fn try_call_sync(
-        &mut self,
-        req: batch_commands_request::Request,
-    ) -> Option<Result<batch_commands_response::Response, Error>> {
-        use batch_commands_request::request::Cmd as ReqCmd;
-        use batch_commands_response::response::Cmd as RespCmd;
-
-        let check_cluster_id = |ctx: &Context| -> Result<(), Error> {
-            let req_cluster_id = ctx.get_cluster_id();
-            if req_cluster_id > 0 && req_cluster_id != self.cluster_id {
-                return Err(Error::ClusterIDMisMatch {
-                    request_id: req_cluster_id,
-                    cluster_id: self.cluster_id,
-                });
-            }
-            Ok(())
-        };
-        // Distributed tracing (`trace_id`) and active resource-metering reporting
-        // (TopSQL / PubSub sinks, including region-level network-IO collection on
-        // untagged requests) require the async path's tracker/metering wrappers.
-        // TiDB attaches `resource_group_tag` and `source_stmt` to every SQL RPC
-        // even when TopSQL is disabled; fast synchronous reads/locks do not
-        // consume them, and blocking lock waits or slow/deadline Coprocessor
-        // calls fall back to the async path with the full Context intact.
-        let can_sync_pb_ctx = |ctx: &Context| -> bool {
-            ctx.get_trace_id().is_empty() && !resource_metering::has_active_data_sinks()
-        };
-
-        match req.cmd {
-            Some(ReqCmd::Get(mut req)) => {
-                if let Err(e) = check_cluster_id(req.get_context()) {
-                    return Some(Err(e));
-                }
-                if !can_sync_pb_ctx(req.get_context()) {
-                    return None;
-                }
-                let penalty_info = self.resource_manager.as_ref().map(|_| {
-                    (
-                        req.get_context().get_resource_control_context().clone(),
-                        req.get_context().get_request_source().to_owned(),
-                    )
-                });
-                let begin = Instant::now();
-                let v = self.storage.try_get_sync(
-                    req.take_context(),
-                    Key::from_raw(req.get_key()),
-                    req.get_version().into(),
-                    req.get_need_commit_ts(),
-                    false,
-                )?;
-                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
-                {
-                    rm.consume_penalty(rc_ctx, req_src);
-                }
-                let elapsed = begin.saturating_elapsed();
-                let mut resp = GetResponse::default();
-                if let Some(err) = extract_region_error(&v) {
-                    resp.set_region_error(err);
-                } else {
-                    match v {
-                        Ok((val, stats)) => {
-                            let exec_detail_v2 = resp.mut_exec_details_v2();
-                            stats
-                                .stats
-                                .write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
-                            exec_detail_v2
-                                .mut_scan_detail_v2()
-                                .set_get_snapshot_nanos(stats.latency_stats.snapshot_wait_time_ns);
-                            exec_detail_v2.mut_ru_v2().set_storage_processed_keys_get(1);
-                            set_time_detail(exec_detail_v2, elapsed, &stats.latency_stats);
-                            let nanos = elapsed.as_nanos() as u64;
-                            exec_detail_v2
-                                .mut_time_detail()
-                                .set_total_rpc_wall_time_ns(nanos);
-                            exec_detail_v2
-                                .mut_time_detail_v2()
-                                .set_total_rpc_wall_time_ns(nanos);
-                            observe_local_request_stages(GrpcTypeKind::kv_get, exec_detail_v2);
-                            match val {
-                                Some(val) => {
-                                    resp.set_value(val.value);
-                                    if let Some(commit_ts) = val.commit_ts {
-                                        resp.set_commit_ts(commit_ts.into_inner());
-                                    }
-                                }
-                                None => resp.set_not_found(true),
-                            }
-                        }
-                        Err(e) => resp.set_error(extract_key_error(&e)),
-                    }
-                }
-                LOCAL_MSG_HISTOGRAM_STATIC
-                    .kv_get
-                    .observe(elapsed.as_secs_f64());
-                Some(Ok(batch_commands_response::Response {
-                    cmd: Some(RespCmd::Get(resp)),
-                    ..Default::default()
-                }))
-            }
-            Some(ReqCmd::BatchGet(mut req)) => {
-                if let Err(e) = check_cluster_id(req.get_context()) {
-                    return Some(Err(e));
-                }
-                if !can_sync_pb_ctx(req.get_context()) {
-                    return None;
-                }
-                let penalty_info = self.resource_manager.as_ref().map(|_| {
-                    (
-                        req.get_context().get_resource_control_context().clone(),
-                        req.get_context().get_request_source().to_owned(),
-                    )
-                });
-                let begin = Instant::now();
-                let keys: Vec<Key> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
-                let requested_keys = keys.len() as u64;
-                let v = self.storage.try_batch_get_sync(
-                    req.take_context(),
-                    keys,
-                    req.get_version().into(),
-                    req.get_need_commit_ts(),
-                    false,
-                )?;
-                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
-                {
-                    rm.consume_penalty(rc_ctx, req_src);
-                }
-                let elapsed = begin.saturating_elapsed();
-                let mut resp = BatchGetResponse::default();
-                if let Some(err) = extract_region_error(&v) {
-                    resp.set_region_error(err);
-                } else {
-                    match v {
-                        Ok((kv_res, stats)) => {
-                            let pairs = map_kv_pair_entries(kv_res);
-                            let exec_detail_v2 = resp.mut_exec_details_v2();
-                            stats
-                                .stats
-                                .write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
-                            exec_detail_v2
-                                .mut_scan_detail_v2()
-                                .set_get_snapshot_nanos(stats.latency_stats.snapshot_wait_time_ns);
-                            exec_detail_v2
-                                .mut_ru_v2()
-                                .set_storage_processed_keys_batch_get(requested_keys);
-                            set_time_detail(exec_detail_v2, elapsed, &stats.latency_stats);
-                            let nanos = elapsed.as_nanos() as u64;
-                            exec_detail_v2
-                                .mut_time_detail()
-                                .set_total_rpc_wall_time_ns(nanos);
-                            exec_detail_v2
-                                .mut_time_detail_v2()
-                                .set_total_rpc_wall_time_ns(nanos);
-                            observe_local_request_stages(
-                                GrpcTypeKind::kv_batch_get,
-                                exec_detail_v2,
-                            );
-                            resp.set_pairs(pairs.into());
-                        }
-                        Err(e) => {
-                            let key_error = extract_key_error(&e);
-                            resp.set_error(key_error.clone());
-                            let mut pair = KvPair::default();
-                            pair.set_error(key_error);
-                            resp.mut_pairs().push(pair);
-                        }
-                    }
-                }
-                LOCAL_MSG_HISTOGRAM_STATIC
-                    .kv_batch_get
-                    .observe(elapsed.as_secs_f64());
-                Some(Ok(batch_commands_response::Response {
-                    cmd: Some(RespCmd::BatchGet(resp)),
-                    ..Default::default()
-                }))
-            }
-            Some(ReqCmd::PessimisticLock(req)) => {
-                if let Err(e) = check_cluster_id(req.get_context()) {
-                    return Some(Err(e));
-                }
-                if !can_sync_pb_ctx(req.get_context()) {
-                    return None;
-                }
-                let penalty_info = self.resource_manager.as_ref().map(|_| {
-                    (
-                        req.get_context().get_resource_control_context().clone(),
-                        req.get_context().get_request_source().to_owned(),
-                    )
-                });
-                let mode = req.get_wake_up_mode();
-                let begin = Instant::now();
-                let typed: crate::storage::txn::commands::TypedCommand<
-                    crate::storage::Result<crate::storage::PessimisticLockResults>,
-                > = req.into();
-                let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd
-                else {
-                    unreachable!()
-                };
-                let (v, stats, snapshot_nanos, process_nanos) =
-                    self.storage.try_acquire_pessimistic_lock_sync(cmd, false)?;
-                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
-                {
-                    rm.consume_penalty(rc_ctx, req_src);
-                }
-                let elapsed = begin.saturating_elapsed();
-                let mut resp = PessimisticLockResponse::default();
-                if let Some(err) = extract_region_error(&v) {
-                    resp.set_region_error(err);
-                } else {
-                    match v {
-                        Ok(res) => match mode {
-                            PessimisticLockWakeUpMode::WakeUpModeForceLock => {
-                                let (res, error) = res.into_pb();
-                                resp.set_results(res.into());
-                                if let Some(e) = error {
-                                    if let Some(region_error) =
-                                        extract_region_error_from_error(&e.0)
-                                    {
-                                        resp.set_region_error(region_error);
-                                    } else {
-                                        resp.set_errors(vec![extract_key_error(&e.0)].into());
-                                    }
-                                }
-                            }
-                            PessimisticLockWakeUpMode::WakeUpModeNormal => {
-                                let (values, not_founds) = res.into_legacy_values_and_not_founds();
-                                resp.set_values(values.into());
-                                resp.set_not_founds(not_founds);
-                            }
-                        },
-                        Err(e) => {
-                            resp.set_errors(vec![extract_key_error(&e)].into());
-                        }
-                    }
-                    let exec_detail_v2 = resp.mut_exec_details_v2();
-                    stats.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
-                    exec_detail_v2
-                        .mut_scan_detail_v2()
-                        .set_get_snapshot_nanos(snapshot_nanos);
-                    exec_detail_v2
-                        .mut_write_detail()
-                        .set_process_nanos(process_nanos);
-                    let nanos = elapsed.as_nanos() as u64;
-                    exec_detail_v2
-                        .mut_time_detail()
-                        .set_total_rpc_wall_time_ns(nanos);
-                    exec_detail_v2
-                        .mut_time_detail_v2()
-                        .set_total_rpc_wall_time_ns(nanos);
-                    observe_local_request_stages(GrpcTypeKind::kv_pessimistic_lock, exec_detail_v2);
-                }
-                LOCAL_MSG_HISTOGRAM_STATIC
-                    .kv_pessimistic_lock
-                    .observe(elapsed.as_secs_f64());
-                Some(Ok(batch_commands_response::Response {
-                    cmd: Some(RespCmd::PessimisticLock(resp)),
-                    ..Default::default()
-                }))
-            }
-            Some(ReqCmd::Coprocessor(req)) => {
-                if let Err(e) = check_cluster_id(req.get_context()) {
-                    return Some(Err(e));
-                }
-                if !can_sync_pb_ctx(req.get_context()) {
-                    return None;
-                }
-                let penalty_info = self.resource_manager.as_ref().map(|_| {
-                    (
-                        req.get_context().get_resource_control_context().clone(),
-                        req.get_context().get_request_source().to_owned(),
-                    )
-                });
-                let begin = Instant::now();
-                let mut resp = self
-                    .copr
-                    .try_handle_unary_request_sync(self.storage.get_engine_mut(), req)?;
-                if let (Some(rm), Some((rc_ctx, req_src))) = (&self.resource_manager, &penalty_info)
-                {
-                    rm.consume_penalty(rc_ctx, req_src);
-                }
-                let elapsed = begin.saturating_elapsed();
-                let exec_detail_v2 = resp.mut_exec_details_v2();
-                let nanos = elapsed.as_nanos() as u64;
-                exec_detail_v2
-                    .mut_time_detail()
-                    .set_total_rpc_wall_time_ns(nanos);
-                exec_detail_v2
-                    .mut_time_detail_v2()
-                    .set_total_rpc_wall_time_ns(nanos);
-                observe_local_request_stages(GrpcTypeKind::coprocessor, exec_detail_v2);
-                LOCAL_MSG_HISTOGRAM_STATIC
-                    .coprocessor
-                    .observe(elapsed.as_secs_f64());
-                Some(Ok(batch_commands_response::Response {
-                    cmd: Some(RespCmd::Coprocessor(resp)),
-                    ..Default::default()
-                }))
-            }
-            _ => None,
-        }
-    }
-
     fn try_get_sync_fast(
         &mut self,
         req: crate::server::local::FastGetRequest<'_>,
@@ -2407,12 +2106,13 @@ fn build_fast_pb_context(c: &crate::server::local::FastContext<'_>) -> Option<Co
     ctx.set_priority(CommandPri::from_i32(c.priority)?);
     ctx.set_isolation_level(IsolationLevel::from_i32(c.isolation_level)?);
     let api_version = ApiVersion::from_i32(c.api_version)?;
-    // `FastContext` does not carry `keyspace_id`; fall back to the full
-    // protobuf path for API V2/V3 multi-tenant keyspace requests.
-    if api_version != ApiVersion::V1 {
+    if !matches!(api_version, ApiVersion::V1 | ApiVersion::V2) {
         return None;
     }
     ctx.set_api_version(api_version);
+    if c.has_keyspace_id {
+        ctx.set_keyspace_id(c.keyspace_id);
+    }
     if c.request_origin != 0 {
         ctx.set_request_origin(RequestOrigin::from_i32(c.request_origin)?);
     }
@@ -4449,5 +4149,70 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn test_build_fast_pb_context_api_v1_and_v2_keyspace() {
+        use kvproto::kvrpcpb::ApiVersion;
+
+        let base = crate::server::local::FastContext {
+            region_id: 11,
+            epoch_conf_ver: 2,
+            epoch_version: 3,
+            peer_id: 4,
+            peer_store_id: 5,
+            peer_role: 0,
+            term: 6,
+            cluster_id: 7,
+            max_execution_duration_ms: 500,
+            override_priority: 0,
+            buckets_version: 8,
+            task_id: 9,
+            resolved_locks: [100, 0, 0, 0],
+            penalty_total_cpu_time_ms: 0.0,
+            penalty_write_bytes: 0.0,
+            priority: 0,
+            isolation_level: 0,
+            api_version: ApiVersion::V1 as i32,
+            request_origin: 0,
+            busy_threshold_ms: 0,
+            keyspace_id: 0,
+            not_fill_cache: false,
+            sync_log: false,
+            record_time_stat: true,
+            record_scan_stat: true,
+            resolved_locks_len: 1,
+            has_keyspace_id: false,
+            request_source: b"external_select",
+            resource_group_name: b"default",
+        };
+
+        let ctx_v1 = build_fast_pb_context(&base).expect("V1 fast context must succeed");
+        assert_eq!(ctx_v1.get_api_version(), ApiVersion::V1);
+        assert!(!ctx_v1.has_keyspace_id());
+
+        let mut v2 = base;
+        v2.api_version = ApiVersion::V2 as i32;
+        v2.has_keyspace_id = true;
+        v2.keyspace_id = 42;
+        let ctx_v2 = build_fast_pb_context(&v2).expect("V2 fast context with keyspace_id must succeed");
+        assert_eq!(ctx_v2.get_api_version(), ApiVersion::V2);
+        assert!(ctx_v2.has_keyspace_id());
+        assert_eq!(ctx_v2.get_keyspace_id(), 42);
+
+        let mut v2_zero = v2;
+        v2_zero.keyspace_id = 0;
+        let ctx_v2_zero =
+            build_fast_pb_context(&v2_zero).expect("V2 fast context with keyspace_id=0 must succeed");
+        assert!(ctx_v2_zero.has_keyspace_id());
+        assert_eq!(ctx_v2_zero.get_keyspace_id(), 0);
+
+        let mut v1ttl = base;
+        v1ttl.api_version = ApiVersion::V1ttl as i32;
+        assert!(build_fast_pb_context(&v1ttl).is_none());
+
+        let mut v3 = base;
+        v3.api_version = ApiVersion::V3 as i32;
+        assert!(build_fast_pb_context(&v3).is_none());
     }
 }
