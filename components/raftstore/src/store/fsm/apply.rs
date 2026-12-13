@@ -880,6 +880,12 @@ pub fn notify_req_region_removed(region_id: u64, cb: impl ErrorCallback) {
     cb.report_error(resp);
 }
 
+pub fn notify_req_region_removed_before_append(region_id: u64, cb: impl ErrorCallback) {
+    let region_not_found = Error::RegionNotFound(region_id);
+    let resp = cmd_resp::new_error(region_not_found);
+    cb.report_rejected_before_append(resp);
+}
+
 /// Calls the callback of `cmd` when it can not be processed further.
 fn notify_stale_command(
     region_id: u64,
@@ -900,6 +906,11 @@ fn notify_stale_command(
 pub fn notify_stale_req(term: u64, cb: impl ErrorCallback) {
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
     cb.report_error(resp);
+}
+
+pub fn notify_stale_req_before_append(term: u64, cb: impl ErrorCallback) {
+    let resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    cb.report_rejected_before_append(resp);
 }
 
 pub fn notify_stale_req_with_msg(term: u64, msg: String, cb: impl ErrorCallback) {

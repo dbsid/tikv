@@ -368,7 +368,7 @@ impl<EK: KvEngine, ER: RaftEngine> tikv_kv::Engine for RaftKv2<EK, ER> {
             early_err: res.err(),
         })
         .inspect(move |ev| {
-            if let WriteEvent::Finished(Err(e)) = ev {
+            if let WriteEvent::Finished(Err(e)) | WriteEvent::RejectedBeforeAppend(e) = ev {
                 let status_kind = get_status_kind_from_engine_error(e);
                 ASYNC_REQUESTS_COUNTER_VEC.write.get(status_kind).inc();
             }

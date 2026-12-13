@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{self, AtomicU64, Ordering},
+        atomic::{self, AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -437,6 +437,10 @@ pub struct ReadDelegate {
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
     pub txn_ext: Arc<TxnExt>,
     pub read_progress: Arc<RegionReadProgress>,
+    /// Mirrors `raft.lead_transferee.is_some()` on the owning `Peer` so local
+    /// write fast paths can bail out before installing memory locks during
+    /// leadership transfer.
+    pub transferring_leader: Arc<AtomicBool>,
     pub pending_remove: bool,
     /// Indicates whether the peer is waiting data. See more in `Peer`.
     pub wait_data: bool,
@@ -462,6 +466,7 @@ impl ReadDelegate {
             txn_extra_op: peer.txn_extra_op.clone(),
             txn_ext: peer.txn_ext.clone(),
             read_progress: peer.read_progress.clone(),
+            transferring_leader: peer.transferring_leader.clone(),
             pending_remove: false,
             wait_data: false,
             bucket_meta: peer
@@ -494,6 +499,7 @@ impl ReadDelegate {
             txn_extra_op,
             txn_ext,
             read_progress,
+            transferring_leader: Arc::new(AtomicBool::new(false)),
             pending_remove: false,
             wait_data: false,
             bucket_meta,
@@ -644,6 +650,7 @@ impl ReadDelegate {
             txn_extra_op: Default::default(),
             txn_ext: Default::default(),
             read_progress,
+            transferring_leader: Arc::new(AtomicBool::new(false)),
             pending_remove: false,
             wait_data: false,
             track_ver: TrackVer::new(),
@@ -1334,6 +1341,10 @@ where
         {
             return None;
         }
+        if req.reject_if_transferring_leader && delegate.transferring_leader.load(Ordering::Acquire)
+        {
+            return None;
+        }
 
         let last_valid_ts = delegate.last_valid_ts;
         let mut local_read_ctx = LocalReadContext::new(&mut self.snap_cache, read_id);
@@ -1650,6 +1661,7 @@ mod tests {
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: Arc::new(TxnExt::default()),
                 read_progress: read_progress.clone(),
+                transferring_leader: Arc::new(AtomicBool::new(false)),
                 pending_remove: false,
                 wait_data: false,
                 track_ver: TrackVer::new(),
@@ -1944,6 +1956,7 @@ mod tests {
                 txn_ext: Arc::new(TxnExt::default()),
                 track_ver: TrackVer::new(),
                 read_progress: Arc::new(RegionReadProgress::new(&region, 0, 0, 1)),
+                transferring_leader: Arc::new(AtomicBool::new(false)),
                 pending_remove: false,
                 wait_data: false,
                 bucket_meta: None,
@@ -2071,6 +2084,7 @@ mod tests {
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: Arc::new(TxnExt::default()),
                 read_progress,
+                transferring_leader: Arc::new(AtomicBool::new(false)),
                 pending_remove: false,
                 wait_data: false,
                 track_ver: TrackVer::new(),
@@ -2686,6 +2700,7 @@ mod tests {
             epoch_version: 3,
             has_epoch: true,
             start_ts: Some(100),
+            reject_if_transferring_leader: false,
         };
 
         // Unregistered region returns None.
@@ -2703,6 +2718,7 @@ mod tests {
             keys: vec![vec![], vec![]],
             sizes: vec![0],
         });
+        let transferring_leader = Arc::new(AtomicBool::new(false));
         {
             let mut meta = store_meta.lock().unwrap();
             let delegate = ReadDelegate {
@@ -2716,6 +2732,7 @@ mod tests {
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::ReadOldValue)),
                 txn_ext: Arc::new(TxnExt::default()),
                 read_progress,
+                transferring_leader: transferring_leader.clone(),
                 pending_remove: false,
                 wait_data: false,
                 track_ver: TrackVer::new(),
@@ -2816,6 +2833,19 @@ mod tests {
                 )
                 .is_none()
         );
+
+        // transferring_leader rejects write snapshots (reject_if_transferring_leader:
+        // true) while keeping normal lease reads available.
+        let write_req = LocalSnapRequest {
+            reject_if_transferring_leader: true,
+            ..base_req
+        };
+        assert!(reader.try_read_local_snap_fast(None, &write_req).is_some());
+        transferring_leader.store(true, Ordering::Release);
+        assert!(reader.try_read_local_snap_fast(None, &write_req).is_none());
+        assert!(reader.try_read_local_snap_fast(None, &base_req).is_some());
+        transferring_leader.store(false, Ordering::Release);
+        assert!(reader.try_read_local_snap_fast(None, &write_req).is_some());
 
         // wait_data, flashback, applied_term mismatch, witness, and expired lease all
         // return None.

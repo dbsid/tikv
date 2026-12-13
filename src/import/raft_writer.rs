@@ -21,7 +21,9 @@ pub async fn wait_write(
 ) -> storage::Result<()> {
     match s.next().await {
         Some(WriteEvent::Finished(Ok(()))) => Ok(()),
-        Some(WriteEvent::Finished(Err(e))) => Err(e.into()),
+        Some(WriteEvent::Finished(Err(e))) | Some(WriteEvent::RejectedBeforeAppend(e)) => {
+            Err(e.into())
+        }
         Some(e) => Err(box_err!("unexpected event: {:?}", e)),
         None => Err(box_err!("stream closed")),
     }

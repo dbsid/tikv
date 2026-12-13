@@ -2232,6 +2232,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             }),
 
             deadline: Some(self.req_ctx.deadline),
+            reject_if_transferring_leader: false,
         };
 
         let snap = unsafe {
