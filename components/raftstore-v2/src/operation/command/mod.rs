@@ -274,7 +274,20 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
             });
         }
         let last_index = self.raft_group().raft.raft_log.last_index();
-        self.raft_group_mut().propose(proposal_ctx.to_vec(), data)?;
+        let region_id = self.region_id();
+        let peer_id = self.peer_id();
+        self.raft_group_mut()
+            .propose(proposal_ctx.to_vec(), data)
+            .map_err(|e| {
+                let uncommitted_size_exceeded = self.is_leader()
+                    && self.raft_group().raft.lead_transferee.is_none()
+                    && self.raft_group().raft.prs().get(peer_id).is_some();
+                Error::from_raft_propose_with_uncommitted_size(
+                    region_id,
+                    e,
+                    uncommitted_size_exceeded,
+                )
+            })?;
         if self.raft_group().raft.raft_log.last_index() == last_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.

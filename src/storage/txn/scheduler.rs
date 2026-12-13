@@ -762,6 +762,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let begin = Instant::now();
         let snap_ctx = SnapContext {
             pb_ctx: &cmd.ctx,
+            reject_if_transferring_leader: true,
             ..Default::default()
         };
         let snapshot = match engine.try_snapshot_sync(&snap_ctx) {
@@ -1061,6 +1062,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let begin = Instant::now();
         let snap_ctx = SnapContext {
             pb_ctx: &cmd.ctx,
+            reject_if_transferring_leader: true,
             ..Default::default()
         };
         let snapshot = match engine.try_snapshot_sync(&snap_ctx) {
@@ -1194,11 +1196,13 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let use_async_apply = self.inner.enable_async_apply_prewrite
             && response_policy == ResponsePolicy::OnCommitted;
-        let subscribed = if use_async_apply {
-            WriteEvent::BASIC_EVENT | WriteEvent::EVENT_COMMITTED
-        } else {
-            WriteEvent::BASIC_EVENT
-        };
+        let subscribed = WriteEvent::BASIC_EVENT
+            | WriteEvent::EVENT_REJECTED_BEFORE_APPEND
+            | if use_async_apply {
+                WriteEvent::EVENT_COMMITTED
+            } else {
+                0
+            };
         let async_write_begin = Instant::now();
         let mut stream = engine.async_write(&ctx, to_be_write, subscribed, None);
         struct InflightWriteGuards<G, E: Engine, L: LockManager> {
@@ -1282,6 +1286,22 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         }
                     }
                     WriteEvent::Proposed => {}
+                    WriteEvent::RejectedBeforeAppend(e) => {
+                        if replied {
+                            warn!(
+                                "post-reply RejectedBeforeAppend in async 1pc prewrite";
+                                "err" => ?e,
+                                "cid" => cid,
+                            );
+                        }
+                        guards.release_all();
+                        if !replied {
+                            if let Some(cb) = on_done.take() {
+                                cb(Some(SyncPrewriteOnePcOutcome::Fallback));
+                            }
+                        }
+                        return;
+                    }
                     WriteEvent::Finished(res) => match res {
                         Ok(()) => {
                             // Write succeeded: keep consumed flow quota.
@@ -2739,6 +2759,36 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         );
                     }
                 }
+                WriteEvent::RejectedBeforeAppend(err) => {
+                    fail_point!("scheduler_async_write_finish");
+                    txn_scheduler.on_write_finished(
+                        cid,
+                        final_pr,
+                        Err(err),
+                        lock_guards,
+                        pipelined,
+                        is_async_apply_prewrite,
+                        new_acquired_locks,
+                        known_txn_status,
+                        tag,
+                        &ctx.request_source,
+                        task_meta_data,
+                        sched_details,
+                    );
+                    KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
+                        .get(tag)
+                        .observe(rows as f64);
+
+                    if txn_scheduler.inner.flow_controller.enabled() {
+                        txn_scheduler
+                            .inner
+                            .flow_controller
+                            .unconsume(region_id, write_size);
+                    }
+                    sched_details.async_write_nanos =
+                        async_write_start.saturating_elapsed().as_nanos() as u64;
+                    return;
+                }
                 WriteEvent::Finished(res) => {
                     fail_point!("scheduler_async_write_finish");
                     let ok = res.is_ok();
@@ -3927,6 +3977,8 @@ mod tests {
         struct SyncOnePcTestEngine {
             inner: RocksEngine,
             events: Arc<std::sync::Mutex<Vec<WriteEvent>>>,
+            last_snap_reject_transfer: Arc<AtomicBool>,
+            last_write_subscribed: Arc<std::sync::atomic::AtomicU8>,
         }
 
         impl Engine for SyncOnePcTestEngine {
@@ -3954,6 +4006,8 @@ mod tests {
                 &mut self,
                 ctx: &SnapContext<'_>,
             ) -> Option<EngineResult<Self::Snap>> {
+                self.last_snap_reject_transfer
+                    .store(ctx.reject_if_transferring_leader, Ordering::SeqCst);
                 Some(self.inner.snapshot(SnapContext {
                     pb_ctx: ctx.pb_ctx,
                     ..Default::default()
@@ -3973,9 +4027,11 @@ mod tests {
                 &self,
                 _ctx: &Context,
                 _batch: WriteData,
-                _subscribed: u8,
+                subscribed: u8,
                 mut on_applied: Option<tikv_kv::OnAppliedCb>,
             ) -> Self::WriteRes {
+                self.last_write_subscribed
+                    .store(subscribed, Ordering::SeqCst);
                 let mut evs: std::collections::VecDeque<WriteEvent> =
                     std::mem::take(&mut *self.events.lock().unwrap()).into();
                 Box::pin(futures::stream::poll_fn(move |_| match evs.pop_front() {
@@ -3985,6 +4041,16 @@ mod tests {
                         }
                         std::task::Poll::Ready(Some(WriteEvent::Finished(res)))
                     }
+                    Some(WriteEvent::RejectedBeforeAppend(err)) => {
+                        let mut res = Err(err);
+                        if let Some(cb) = on_applied.take() {
+                            cb(&mut res);
+                        }
+                        std::task::Poll::Ready(Some(match res {
+                            Err(e) => WriteEvent::RejectedBeforeAppend(e),
+                            Ok(()) => WriteEvent::Finished(Ok(())),
+                        }))
+                    }
                     Some(ev) => std::task::Poll::Ready(Some(ev)),
                     None => std::task::Poll::Ready(None),
                 }))
@@ -3993,9 +4059,13 @@ mod tests {
 
         let base_engine = TestEngineBuilder::new().build().unwrap();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let last_snap_reject_transfer = Arc::new(AtomicBool::new(false));
+        let last_write_subscribed = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let mut engine = SyncOnePcTestEngine {
             inner: base_engine,
             events: events.clone(),
+            last_snap_reject_transfer: last_snap_reject_transfer.clone(),
+            last_write_subscribed: last_write_subscribed.clone(),
         };
         let cm = ConcurrencyManager::new_for_test(1.into());
         let config = Config {
@@ -4185,5 +4255,127 @@ mod tests {
             !cm.has_one_pc_locks(),
             "C-01: 1PC lock guard leaked on StaleCommand"
         );
+        assert!(
+            last_snap_reject_transfer.load(Ordering::SeqCst),
+            "1PC snapshot fast path must set reject_if_transferring_leader"
+        );
+        assert!(
+            WriteEvent::subscribed_rejected_before_append(
+                last_write_subscribed.load(Ordering::SeqCst)
+            ),
+            "1PC async write must subscribe to EVENT_REJECTED_BEFORE_APPEND"
+        );
+
+        // Case 5 (F4): ProposalDropped mapped to NotLeader (leader transfer)
+        // and ServerIsBusy (max_uncommitted_size) both fall back cleanly.
+        for (idx, uncommitted_size_exceeded) in [false, true].into_iter().enumerate() {
+            let dropped_err: kvproto::errorpb::Error =
+                raftstore::Error::from_raft_propose_with_uncommitted_size(
+                    1,
+                    raft::Error::ProposalDropped,
+                    uncommitted_size_exceeded,
+                )
+                .into();
+            *events.lock().unwrap() = vec![WriteEvent::Finished(Err(tikv_kv::Error::from(
+                tikv_kv::ErrorInner::Request(dropped_err),
+            )))];
+            let outcome_dropped = Arc::new(std::sync::Mutex::new(None));
+            let outcome_dropped_cb = outcome_dropped.clone();
+            let key = format!("k_dropped_{}", idx);
+            let start = scheduler.try_prewrite_one_pc_async(
+                &mut engine,
+                make_prewrite_cmd(key.as_bytes(), 50 + idx as u64),
+                None,
+                move |o| {
+                    *outcome_dropped_cb.lock().unwrap() = Some(o);
+                },
+            );
+            match start {
+                SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+                _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+            }
+            assert!(matches!(
+                outcome_dropped.lock().unwrap().take(),
+                Some(Some(SyncPrewriteOnePcOutcome::Fallback))
+            ));
+            assert!(!cm.has_one_pc_locks());
+        }
+
+        // Case 6 (F4): message-only error via Finished(Err) MUST stay WriteError.
+        let mut msg_only_err = kvproto::errorpb::Error::default();
+        msg_only_err.set_message("Raft raft: proposal dropped".to_owned());
+        *events.lock().unwrap() = vec![WriteEvent::Finished(Err(tikv_kv::Error::from(
+            tikv_kv::ErrorInner::Request(msg_only_err),
+        )))];
+        let outcome_msg = Arc::new(std::sync::Mutex::new(None));
+        let outcome_msg_cb = outcome_msg.clone();
+        let start = scheduler.try_prewrite_one_pc_async(
+            &mut engine,
+            make_prewrite_cmd(b"k_msg_only", 60),
+            None,
+            move |o| {
+                *outcome_msg_cb.lock().unwrap() = Some(o);
+            },
+        );
+        match start {
+            SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+            _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+        }
+        assert!(matches!(
+            outcome_msg.lock().unwrap().take(),
+            Some(Some(SyncPrewriteOnePcOutcome::WriteError(_)))
+        ));
+        assert!(!cm.has_one_pc_locks());
+
+        // Case 7 (R1): WriteEvent::RejectedBeforeAppend MUST map even
+        // StaleCommand, RegionNotFound, and message-only errors to Fallback.
+        for (i, err) in vec![
+            {
+                let mut e = kvproto::errorpb::Error::default();
+                e.mut_stale_command();
+                e
+            },
+            {
+                let mut e = kvproto::errorpb::Error::default();
+                e.mut_region_not_found().set_region_id(1);
+                e
+            },
+            {
+                let mut e = kvproto::errorpb::Error::default();
+                e.set_message("peer is applying snapshot".to_owned());
+                e
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *events.lock().unwrap() = vec![WriteEvent::RejectedBeforeAppend(tikv_kv::Error::from(
+                tikv_kv::ErrorInner::Request(err),
+            ))];
+            let outcome_pre = Arc::new(std::sync::Mutex::new(None));
+            let outcome_pre_cb = outcome_pre.clone();
+            let key = format!("k_pre_append_{}", i);
+            let start = scheduler.try_prewrite_one_pc_async(
+                &mut engine,
+                make_prewrite_cmd(key.as_bytes(), 70 + i as u64),
+                None,
+                move |o| {
+                    *outcome_pre_cb.lock().unwrap() = Some(o);
+                },
+            );
+            match start {
+                SyncPrewriteOnePcStart::Pending(fut) => futures::executor::block_on(fut),
+                _ => panic!("expected SyncPrewriteOnePcStart::Pending"),
+            }
+            assert!(
+                matches!(
+                    outcome_pre.lock().unwrap().take(),
+                    Some(Some(SyncPrewriteOnePcOutcome::Fallback))
+                ),
+                "R1: RejectedBeforeAppend case {} must map to Fallback",
+                i
+            );
+            assert!(!cm.has_one_pc_locks());
+        }
     }
 }

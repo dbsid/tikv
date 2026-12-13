@@ -55,6 +55,18 @@ pub enum Error {
     #[error("peer is not leader for region {0}, leader may {1:?}")]
     NotLeader(u64, Option<metapb::Peer>),
 
+    /// raft-rs rejected the proposal before appending it, so the entry can
+    /// never commit. Clients receive it as `NotLeader`.
+    #[error("peer is not leader for region {0}, raft: proposal dropped")]
+    ProposalDropped(u64),
+
+    /// raft-rs rejected the proposal before appending it because uncommitted
+    /// log size reached `max_uncommitted_size` on an active leader. Clients
+    /// receive it as `ServerIsBusy` so they back off without invalidating the
+    /// leader cache.
+    #[error("region {0} uncommitted raft log size limit exceeded, raft: proposal dropped")]
+    ProposalDroppedUncommittedSize(u64),
+
     #[error("store ids {0:?}, errmsg {1}")]
     DiskFull(Vec<u64>, String),
 
@@ -156,6 +168,40 @@ pub enum Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+impl Error {
+    /// Maps an error returned by `RawNode::propose` or
+    /// `RawNode::propose_conf_change` to a raftstore error.
+    ///
+    /// raft-rs returns `ProposalDropped` only before it appends the entry: a
+    /// leader transfer is in progress, the uncommitted-size limit is reached,
+    /// there is no leader, or this peer is no longer a member. The entry can
+    /// never commit. When `uncommitted_size_exceeded` is true (active leader
+    /// with no transfer in progress and still in its configuration), map it to
+    /// `Error::ProposalDroppedUncommittedSize` (`ServerIsBusy`) so clients back
+    /// off without invalidating their leader cache; otherwise map it to
+    /// `Error::ProposalDropped` (`NotLeader`). Every other raft error is
+    /// returned unchanged.
+    pub fn from_raft_propose_with_uncommitted_size(
+        region_id: u64,
+        err: raft::Error,
+        uncommitted_size_exceeded: bool,
+    ) -> Error {
+        match err {
+            raft::Error::ProposalDropped if uncommitted_size_exceeded => {
+                Error::ProposalDroppedUncommittedSize(region_id)
+            }
+            raft::Error::ProposalDropped => Error::ProposalDropped(region_id),
+            err => Error::Raft(err),
+        }
+    }
+
+    /// Maps an error returned by `RawNode::propose` assuming the drop is not
+    /// uncommitted-size backpressure.
+    pub fn from_raft_propose(region_id: u64, err: raft::Error) -> Error {
+        Self::from_raft_propose_with_uncommitted_size(region_id, err, false)
+    }
+}
+
 impl From<Error> for errorpb::Error {
     fn from(err: Error) -> errorpb::Error {
         let mut errorpb = errorpb::Error::default();
@@ -170,6 +216,14 @@ impl From<Error> for errorpb::Error {
                     errorpb.mut_not_leader().set_leader(leader);
                 }
                 errorpb.mut_not_leader().set_region_id(region_id);
+            }
+            Error::ProposalDropped(region_id) => {
+                errorpb.mut_not_leader().set_region_id(region_id);
+            }
+            Error::ProposalDroppedUncommittedSize(_) => {
+                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+                server_is_busy_err.set_reason(RAFTSTORE_IS_BUSY.to_owned());
+                errorpb.set_server_is_busy(server_is_busy_err);
             }
             Error::DiskFull(store_id, reason) => {
                 errorpb.mut_disk_full().set_store_id(store_id);
@@ -334,6 +388,9 @@ impl ErrorCodeExt for Error {
             Error::StoreNotMatch { .. } => error_code::raftstore::STORE_NOT_MATCH,
             Error::RegionNotFound(_) => error_code::raftstore::REGION_NOT_FOUND,
             Error::NotLeader(..) => error_code::raftstore::NOT_LEADER,
+            Error::ProposalDropped(_) | Error::ProposalDroppedUncommittedSize(_) => {
+                error_code::raft::PROPOSAL_DROPPED
+            }
             Error::DiskFull(..) => error_code::raftstore::DISK_FULL,
             Error::RecoveryInProgress(..) => error_code::raftstore::RECOVERY_IN_PROGRESS,
             Error::FlashbackInProgress(..) => error_code::raftstore::FLASHBACK_IN_PROGRESS,
@@ -380,5 +437,49 @@ mod tests {
             "deadline is exceeded".to_string()
         );
         assert_eq!(err.get_message(), "Deadline is exceeded");
+    }
+
+    #[test]
+    fn test_raft_propose_error_mapping() {
+        use error_code::ErrorCodeExt;
+
+        let err = Error::from_raft_propose(7, raft::Error::ProposalDropped);
+        assert!(matches!(err, Error::ProposalDropped(7)), "{:?}", err);
+        assert_eq!(err.error_code(), error_code::raft::PROPOSAL_DROPPED);
+        let pb: errorpb::Error = err.into();
+        assert!(pb.has_not_leader(), "{:?}", pb);
+        assert_eq!(pb.get_not_leader().get_region_id(), 7);
+        assert!(!pb.get_not_leader().has_leader());
+        assert!(
+            pb.get_message().contains("raft: proposal dropped"),
+            "{:?}",
+            pb
+        );
+
+        let busy_err =
+            Error::from_raft_propose_with_uncommitted_size(7, raft::Error::ProposalDropped, true);
+        assert!(
+            matches!(busy_err, Error::ProposalDroppedUncommittedSize(7)),
+            "{:?}",
+            busy_err
+        );
+        assert_eq!(busy_err.error_code(), error_code::raft::PROPOSAL_DROPPED);
+        let busy_pb: errorpb::Error = busy_err.into();
+        assert!(busy_pb.has_server_is_busy(), "{:?}", busy_pb);
+        assert!(!busy_pb.has_not_leader(), "{:?}", busy_pb);
+        assert_eq!(
+            busy_pb.get_server_is_busy().get_reason(),
+            super::RAFTSTORE_IS_BUSY
+        );
+        assert!(
+            busy_pb.get_message().contains("raft: proposal dropped"),
+            "{:?}",
+            busy_pb
+        );
+
+        assert!(matches!(
+            Error::from_raft_propose(7, raft::Error::StepLocalMsg),
+            Error::Raft(raft::Error::StepLocalMsg)
+        ));
     }
 }

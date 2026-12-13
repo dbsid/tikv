@@ -8,7 +8,7 @@ use std::{
     mem,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -382,7 +382,7 @@ impl<S: Snapshot> CmdEpochChecker<S> {
             self.pending_prepare_flashback_index = 0;
             for cmd in self.proposed_admin_cmd.drain(..) {
                 for cb in cmd.cbs {
-                    apply::notify_stale_req(term, cb);
+                    apply::notify_stale_req_before_append(term, cb);
                 }
             }
         }
@@ -472,7 +472,7 @@ impl<S: Snapshot> CmdEpochChecker<S> {
                         vec![region.to_owned()],
                     ));
                     cmd_resp::bind_term(&mut resp, term);
-                    cb.report_error(resp);
+                    cb.report_rejected_before_append(resp);
                 }
             } else {
                 break;
@@ -507,7 +507,7 @@ impl<S: Snapshot> Drop for CmdEpochChecker<S> {
         } else {
             for state in self.proposed_admin_cmd.drain(..) {
                 for cb in state.cbs {
-                    apply::notify_stale_req(self.term, cb);
+                    apply::notify_stale_req_before_append(self.term, cb);
                 }
             }
         }
@@ -1049,6 +1049,11 @@ where
 
     pub read_progress: Arc<RegionReadProgress>,
 
+    /// Shared flag mirrored into `ReadDelegate` so local write fast paths can
+    /// fall back before installing memory locks while leadership transfer is in
+    /// progress.
+    pub transferring_leader: Arc<AtomicBool>,
+
     pub memtrace_raft_entries: usize,
     /// Used for sending write msg.
     write_router: WriteRouter<EK, ER>,
@@ -1225,6 +1230,7 @@ where
                 REGION_READ_PROGRESS_CAP,
                 peer_id,
             )),
+            transferring_leader: Arc::new(AtomicBool::new(false)),
             memtrace_raft_entries: 0,
             write_router: WriteRouter::new(tag),
             unpersisted_readies: VecDeque::default(),
@@ -1652,6 +1658,7 @@ where
         }
 
         self.pending_reads.clear_all(Some(region_id));
+        self.transferring_leader.store(false, Ordering::Release);
 
         for Proposal { cb, .. } in self.proposals.queue.drain(..) {
             apply::notify_req_region_removed(region_id, cb);
@@ -2205,7 +2212,9 @@ where
         let from_id = m.get_from();
         let has_snap_task = self.get_store().has_gen_snap_task();
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
-        self.raft_group.step(m)?;
+        let res = self.raft_group.step(m);
+        self.sync_transferring_leader();
+        res?;
         self.report_commit_log_duration(pre_commit_index, &mut ctx.raft_metrics);
 
         let mut for_balance = false;
@@ -2661,6 +2670,7 @@ where
         }
         self.transfer_leader_state.leader_transferee =
             self.raft_group.raft.lead_transferee.unwrap_or_default();
+        self.sync_transferring_leader();
     }
 
     /// Correctness depends on the order between calling this function and
@@ -4121,6 +4131,7 @@ where
         mut disk_full_opt: DiskFullOpt,
     ) -> bool {
         if self.pending_remove.is_some() {
+            apply::notify_req_region_removed_before_append(self.region_id, cb);
             return false;
         }
 
@@ -4165,7 +4176,7 @@ where
         match res {
             Err(e) => {
                 cmd_resp::bind_error(&mut err_resp, e);
-                cb.invoke_with_response(err_resp);
+                cb.invoke_rejected_before_append(err_resp);
                 self.post_propose_fail(req_admin_cmd_type);
                 false
             }
@@ -4260,7 +4271,28 @@ where
         );
 
         self.raft_group.transfer_leader(peer.get_id());
+        self.sync_transferring_leader();
         self.should_wake_up = true;
+    }
+
+    #[inline]
+    pub fn sync_transferring_leader(&self) {
+        let transferring = self.raft_group.raft.lead_transferee.is_some();
+        if self.transferring_leader.load(Ordering::Relaxed) != transferring {
+            self.transferring_leader
+                .store(transferring, Ordering::Release);
+        }
+    }
+
+    fn map_raft_propose_err(&self, err: raft::Error) -> Error {
+        let uncommitted_size_exceeded = self.is_leader()
+            && self.raft_group.raft.lead_transferee.is_none()
+            && self.raft_group.raft.prs().get(self.peer_id()).is_some();
+        Error::from_raft_propose_with_uncommitted_size(
+            self.region_id,
+            err,
+            uncommitted_size_exceeded,
+        )
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer, context: TransferLeaderContext) -> bool {
@@ -4945,7 +4977,9 @@ where
 
         fail_point!("raft_propose", |_| Ok(Either::Right(0)));
         let propose_index = self.next_proposal_index();
-        self.raft_group.propose(ctx.to_vec(), data)?;
+        self.raft_group
+            .propose(ctx.to_vec(), data)
+            .map_err(|e| self.map_raft_propose_err(e))?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
@@ -5420,7 +5454,8 @@ where
 
         let propose_index = self.next_proposal_index();
         self.raft_group
-            .propose_conf_change(ProposalContext::SYNC_LOG.to_vec(), cc)?;
+            .propose_conf_change(ProposalContext::SYNC_LOG.to_vec(), cc)
+            .map_err(|e| self.map_raft_propose_err(e))?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
@@ -6385,6 +6420,7 @@ where
     pub fn post_raft_group_tick(&mut self) {
         self.transfer_leader_state.leader_transferee =
             self.raft_group.raft.lead_transferee.unwrap_or_default();
+        self.sync_transferring_leader();
     }
 }
 
@@ -7162,9 +7198,14 @@ mod tests {
             request.mut_admin_request().set_cmd_type(cmd_type);
             request
         }
-        fn new_cb() -> (Callback<KvTestSnapshot>, mpsc::Receiver<()>) {
+        fn new_cb() -> (Callback<KvTestSnapshot>, mpsc::Receiver<bool>) {
             let (tx, rx) = mpsc::channel();
-            (Callback::write(Box::new(move |_| tx.send(()).unwrap())), rx)
+            (
+                Callback::write(Box::new(move |resp| {
+                    tx.send(resp.rejected_before_append).unwrap()
+                })),
+                rx,
+            )
         }
 
         let region = metapb::Region::default();
@@ -7262,7 +7303,7 @@ mod tests {
         }
         epoch_checker.advance_apply(7, 12, &region);
         for rx in rxs {
-            rx.try_recv().unwrap();
+            assert!(rx.try_recv().unwrap());
         }
 
         // Should invoke callbacks when term is increased.
@@ -7270,14 +7311,14 @@ mod tests {
         let (cb, rx) = new_cb();
         epoch_checker.attach_to_conflict_cmd(8, cb);
         assert_eq!(epoch_checker.propose_check_epoch(&normal_cmd, 13), None);
-        rx.try_recv().unwrap();
+        assert!(rx.try_recv().unwrap());
 
         // Should invoke callbacks when it's dropped.
         epoch_checker.post_propose(AdminCmdType::BatchSplit, 9, 13);
         let (cb, rx) = new_cb();
         epoch_checker.attach_to_conflict_cmd(9, cb);
         drop(epoch_checker);
-        rx.try_recv().unwrap();
+        assert!(rx.try_recv().unwrap());
     }
 
     #[test]

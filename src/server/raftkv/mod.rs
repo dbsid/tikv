@@ -273,6 +273,7 @@ pub fn drop_on_applied_callback() -> WriteResponse {
     error!("async write on_applied callback is dropped"; "backtrace" => ?bt);
     let mut write_resp = WriteResponse {
         response: Default::default(),
+        rejected_before_append: false,
     };
     write_resp
         .response
@@ -281,7 +282,8 @@ pub fn drop_on_applied_callback() -> WriteResponse {
     write_resp
 }
 
-const WRITE_EVENT_CLOSED: u8 = u8::MAX - 1;
+const WRITE_EVENT_CLOSED: u8 = u8::MAX - 2;
+const WRITE_EVENT_REJECTED_BEFORE_APPEND: u8 = u8::MAX - 1;
 const WRITE_EVENT_FINISHED: u8 = u8::MAX;
 
 struct WriteResCore {
@@ -322,6 +324,10 @@ impl Stream for WriteResSub {
             WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
             WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
             WRITE_EVENT_CLOSED => Poll::Ready(None),
+            WRITE_EVENT_REJECTED_BEFORE_APPEND => {
+                let err = unsafe { (*s.core.result.get()).take().unwrap().unwrap_err() };
+                Poll::Ready(Some(WriteEvent::RejectedBeforeAppend(err)))
+            }
             WRITE_EVENT_FINISHED => {
                 let result = unsafe { (*s.core.result.get()).take().unwrap() };
                 Poll::Ready(Some(WriteEvent::Finished(result)))
@@ -355,7 +361,7 @@ impl WriteResFeed {
     }
 
     fn is_finished(&self) -> bool {
-        self.core.ev.load(Ordering::Acquire) == WRITE_EVENT_FINISHED
+        self.core.ev.load(Ordering::Acquire) >= WRITE_EVENT_REJECTED_BEFORE_APPEND
     }
 
     fn notify_proposed(&self) {
@@ -390,6 +396,16 @@ impl WriteResFeed {
         self.core.ev.store(WRITE_EVENT_FINISHED, Ordering::Release);
         self.core.wake.wake();
     }
+
+    fn notify_rejected_before_append(&self, err: kv::Error) {
+        unsafe {
+            (*self.core.result.get()) = Some(Err(err));
+        }
+        self.core
+            .ev
+            .store(WRITE_EVENT_REJECTED_BEFORE_APPEND, Ordering::Release);
+        self.core.wake.wake();
+    }
 }
 
 /// Terminal handle owned by `applied_cb` so dropping `applied_cb` without
@@ -414,6 +430,12 @@ impl WriteResTerminal {
     fn notify(&mut self, result: kv::Result<()>) {
         if let Some(feed) = self.0.take() {
             feed.notify(result);
+        }
+    }
+
+    fn notify_rejected_before_append(&mut self, err: kv::Error) {
+        if let Some(feed) = self.0.take() {
+            feed.notify_rejected_before_append(err);
         }
     }
 }
@@ -463,6 +485,7 @@ fn dispatch_write_command<S, PR>(
                     ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
                 ))));
             });
+            let rejected_before_append = resp.rejected_before_append;
             let mut res = match on_write_result::<S>(resp) {
                 Ok(CmdRes::Resp(_)) => {
                     ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
@@ -480,12 +503,22 @@ fn dispatch_write_command<S, PR>(
             if let Some(cb) = on_applied {
                 cb(&mut res);
             }
+            if rejected_before_append && WriteEvent::subscribed_rejected_before_append(subscribed) {
+                if let Err(e) = res {
+                    if !matches!(&*e.0, KvErrorInner::Undetermined(_)) {
+                        applied_tx.notify_rejected_before_append(e);
+                        return;
+                    }
+                    res = Err(e);
+                }
+            }
             applied_tx.notify(res);
         }),
         move || {
             if drop_check_tx.is_finished() {
                 WriteResponse {
                     response: Default::default(),
+                    rejected_before_append: false,
                 }
             } else {
                 drop_on_applied_callback()
@@ -505,7 +538,11 @@ fn dispatch_write_command<S, PR>(
         // Notify the caller BEFORE dropping `raft_cmd` so `MustCall::drop`
         // observes `is_finished() == true`, skips `drop_on_applied_callback()`
         // and `on_applied`, and never writes `WriteResCore.result` twice.
-        tx.notify(Err(kv::Error::from(send_err)));
+        if WriteEvent::subscribed_rejected_before_append(subscribed) {
+            tx.notify_rejected_before_append(kv::Error::from(send_err));
+        } else {
+            tx.notify(Err(kv::Error::from(send_err)));
+        }
         drop(raft_cmd);
     }
 }
@@ -742,10 +779,18 @@ where
             // Note that `on_applied` is not called in this case. We send message to the
             // channel here to notify the caller that the writing ended, like
             // how the `applied_cb` does.
-            tx.notify(res);
+            if WriteEvent::subscribed_rejected_before_append(subscribed) {
+                if let Err(e) = res {
+                    tx.notify_rejected_before_append(e);
+                } else {
+                    tx.notify(res);
+                }
+            } else {
+                tx.notify(res);
+            }
         }
         rx.inspect(move |ev| {
-            if let WriteEvent::Finished(Err(e)) = ev {
+            if let WriteEvent::Finished(Err(e)) | WriteEvent::RejectedBeforeAppend(e) = ev {
                 let status_kind = get_status_kind_from_engine_error(e);
                 ASYNC_REQUESTS_COUNTER_VEC.write.get(status_kind).inc();
             }
@@ -883,6 +928,7 @@ where
         epoch_version: ctx.pb_ctx.get_region_epoch().get_version(),
         has_epoch: ctx.pb_ctx.has_region_epoch(),
         start_ts: ctx.start_ts.map(|ts| ts.into_inner()),
+        reject_if_transferring_leader: ctx.reject_if_transferring_leader,
     };
 
     let begin_instant = Instant::now();
@@ -1288,6 +1334,52 @@ mod tests {
                     }
                 }
                 other => panic!("unexpected WriteResSub outcome: {other:?}"),
+            }
+            assert!(matches!(
+                Pin::new(&mut rx).poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        }
+
+        // When subscribed with EVENT_REJECTED_BEFORE_APPEND, pre-proposal
+        // router send failures emit WriteEvent::RejectedBeforeAppend and still
+        // disarm MustCall cleanly without running on_applied.
+        for disconnected in [false, true] {
+            let on_applied_called = Arc::new(AtomicBool::new(false));
+            let on_applied_called_clone = Arc::clone(&on_applied_called);
+            let on_applied: OnAppliedCb = Box::new(move |_res| {
+                on_applied_called_clone.store(true, Ordering::SeqCst);
+            });
+
+            let mut cmd = RaftCmdRequest::default();
+            cmd.mut_header().set_region_id(42);
+            let (tx, mut rx) = WriteResFeed::pair();
+            let router = FailingRouter { disconnected };
+            dispatch_write_command::<engine_rocks::RocksSnapshot, _>(
+                &router,
+                cmd,
+                RaftCmdExtraOpts::default(),
+                &tx,
+                WriteEvent::BASIC_EVENT | WriteEvent::EVENT_REJECTED_BEFORE_APPEND,
+                Instant::now_coarse(),
+                Some(on_applied),
+            );
+
+            assert!(!on_applied_called.load(Ordering::SeqCst));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            match Pin::new(&mut rx).poll_next(&mut cx) {
+                Poll::Ready(Some(WriteEvent::RejectedBeforeAppend(KvError(
+                    box KvErrorInner::Request(err),
+                )))) => {
+                    if disconnected {
+                        assert!(err.has_region_not_found(), "{err:?}");
+                        assert_eq!(err.get_region_not_found().get_region_id(), 42);
+                    } else {
+                        assert!(err.has_server_is_busy(), "{err:?}");
+                    }
+                }
+                other => panic!("expected RejectedBeforeAppend, got {other:?}"),
             }
             assert!(matches!(
                 Pin::new(&mut rx).poll_next(&mut cx),

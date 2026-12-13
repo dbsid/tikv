@@ -138,6 +138,7 @@ pub struct LocalSnapRequest {
     pub epoch_version: u64,
     pub has_epoch: bool,
     pub start_ts: Option<u64>,
+    pub reject_if_transferring_leader: bool,
 }
 
 pub trait LocalReadRouter<EK>: Send + Clone

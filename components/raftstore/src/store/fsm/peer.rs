@@ -303,6 +303,8 @@ where
 {
     fn drop(&mut self) {
         self.peer.stop();
+        let region_id = self.region_id();
+        self.batch_req_builder.clear_pending_callbacks(region_id);
         let mut raft_messages_size = 0;
         while let Ok(msg) = self.receiver.try_recv() {
             let callback = match msg {
@@ -317,10 +319,10 @@ where
 
             let mut err = errorpb::Error::default();
             err.set_message("region is not found".to_owned());
-            err.mut_region_not_found().set_region_id(self.region_id());
+            err.mut_region_not_found().set_region_id(region_id);
             let mut resp = RaftCmdResponse::default();
             resp.mut_header().set_error(err);
-            callback.invoke_with_response(resp);
+            callback.invoke_rejected_before_append(resp);
         }
         (match self.hibernate_state.group_state() {
             GroupState::Idle | GroupState::PreChaos => &HIBERNATED_PEER_STATE_GAUGE.hibernated,
@@ -720,7 +722,11 @@ where
                     for cb in cbs {
                         let mut cmd_resp = RaftCmdResponse::default();
                         cmd_resp.set_header(resp.response.get_header().clone());
-                        cb.invoke_with_response(cmd_resp);
+                        if resp.rejected_before_append {
+                            cb.invoke_rejected_before_append(cmd_resp);
+                        } else {
+                            cb.invoke_with_response(cmd_resp);
+                        }
                     }
                 }),
                 proposed_cb,
@@ -730,6 +736,25 @@ where
             return Some((req, cb));
         }
         None
+    }
+
+    fn clear_pending_callbacks(&mut self, region_id: u64) {
+        self.batch_req_size = 0;
+        self.has_proposed_cb = false;
+        self.propose_checked = None;
+        self.request = None;
+        self.lock_cf_keys.clear();
+        if self.callbacks.is_empty() {
+            return;
+        }
+        let mut err = errorpb::Error::default();
+        err.set_message("region is not found".to_owned());
+        err.mut_region_not_found().set_region_id(region_id);
+        let mut resp = RaftCmdResponse::default();
+        resp.mut_header().set_error(err);
+        for cb in self.callbacks.drain(..) {
+            cb.invoke_rejected_before_append(resp.clone());
+        }
     }
 }
 
@@ -922,7 +947,8 @@ where
                     });
 
                     if let Some(Err(e)) = cmd.extra_opts.deadline.map(|deadline| deadline.check()) {
-                        cmd.callback.invoke_with_response(new_error(e.into()));
+                        cmd.callback
+                            .invoke_rejected_before_append(new_error(e.into()));
                         continue;
                     }
 
@@ -1590,11 +1616,13 @@ where
                     CampaignType::ForceLeader => {
                         // Forcely campaign to be the leader of the region.
                         let _ = self.fsm.peer.raft_group.campaign();
+                        self.fsm.peer.sync_transferring_leader();
                     }
                     CampaignType::UnsafeSplitCampaign => {
                         // If the message is sent by the parent, it means that the parent is already
                         // the leader of the parent region.
                         let _ = self.fsm.peer.maybe_campaign(true);
+                        self.fsm.peer.sync_transferring_leader();
                     }
                 }
                 self.fsm.has_ready = true;
@@ -2087,6 +2115,7 @@ where
                 "err" => ?e,
             );
         }
+        self.fsm.peer.sync_transferring_leader();
         assert_eq!(self.fsm.peer.get_role(), StateRole::Candidate);
         if !self
             .fsm
@@ -4425,6 +4454,9 @@ where
         // Mark itself `PendingRemoveReason::ReadyToDestroy` to represent that this peer
         // is ready to be removed.
         self.fsm.peer.pending_remove = Some(PendingRemoveReason::ReadyToDestroy);
+        self.fsm
+            .batch_req_builder
+            .clear_pending_callbacks(self.region_id());
 
         // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
         self.fsm.peer.disable_apply_unpersisted_log(0);
@@ -4705,6 +4737,7 @@ where
                 Err(raft::Error::NotExists { .. }) | Err(raft::Error::Exists { .. }) => {}
                 _ => unreachable!(),
             }
+            self.fsm.peer.sync_transferring_leader();
         } else {
             // Please take a look at test case
             // test_redundant_conf_change_by_snapshot.
@@ -6353,7 +6386,7 @@ where
         diskfullopt: DiskFullOpt,
     ) {
         if self.fsm.peer.pending_remove.is_some() {
-            apply::notify_req_region_removed(self.region_id(), cb);
+            apply::notify_req_region_removed_before_append(self.region_id(), cb);
             return;
         }
 
@@ -6382,7 +6415,7 @@ where
                     "message" => ?msg,
                     "err" => %e,
                 );
-                cb.invoke_with_response(new_error(e));
+                cb.invoke_rejected_before_append(new_error(e));
                 return;
             }
             _ => (),
@@ -6397,7 +6430,7 @@ where
                 "err" => %e,
                 "error_code" => %e.error_code(),
             );
-            cb.invoke_with_response(new_error(e));
+            cb.invoke_rejected_before_append(new_error(e));
             return;
         }
 
@@ -8514,5 +8547,183 @@ mod tests {
             Priority::Low,
             "a noisy table in the middle of the region must demote it"
         );
+    }
+
+    #[test]
+    fn test_batch_request_builder_propagates_rejected_before_append() {
+        use std::sync::mpsc;
+
+        for expected in [true, false] {
+            let mut builder = BatchRaftCmdRequestBuilder::<KvTestEngine>::new();
+            let mut rxs = Vec::new();
+            for key in [b"k1".as_slice(), b"k2".as_slice()] {
+                let mut req = RaftCmdRequest::default();
+                let mut put = PutRequest::default();
+                put.set_key(key.to_vec());
+                put.set_value(b"v".to_vec());
+                let mut r = Request::default();
+                r.set_cmd_type(CmdType::Put);
+                r.set_put(put);
+                req.mut_requests().push(r);
+                let size = req.compute_size();
+                let (tx, rx) = mpsc::channel();
+                let cb = Callback::write(Box::new(move |resp| {
+                    tx.send(resp.rejected_before_append).unwrap();
+                }));
+                builder.add(RaftCommand::new(req, cb), size);
+                rxs.push(rx);
+            }
+            let (_, batch_cb) = builder.build(&mut RaftMetrics::new(true)).unwrap();
+            let resp = new_error(Error::StaleCommand);
+            if expected {
+                batch_cb.invoke_rejected_before_append(resp);
+            } else {
+                batch_cb.invoke_with_response(resp);
+            }
+            for rx in rxs {
+                assert_eq!(rx.try_recv().unwrap(), expected);
+            }
+        }
+
+        // Buffered commands that were delayed by `cmd_batch` and never built/proposed
+        // must also be rejected before append with `RegionNotFound` when cleared on
+        // peer destroy / `PeerFsm::drop`.
+        let mut builder = BatchRaftCmdRequestBuilder::<KvTestEngine>::new();
+        let mut rxs = Vec::new();
+        for key in [b"k3".as_slice(), b"k4".as_slice()] {
+            let mut req = RaftCmdRequest::default();
+            let mut put = PutRequest::default();
+            put.set_key(key.to_vec());
+            put.set_value(b"v".to_vec());
+            let mut r = Request::default();
+            r.set_cmd_type(CmdType::Put);
+            r.set_put(put);
+            req.mut_requests().push(r);
+            let size = req.compute_size();
+            let (tx, rx) = mpsc::channel();
+            let cb = Callback::write(Box::new(move |resp| {
+                tx.send((
+                    resp.rejected_before_append,
+                    resp.response
+                        .get_header()
+                        .get_error()
+                        .has_region_not_found(),
+                ))
+                .unwrap();
+            }));
+            builder.add(RaftCommand::new(req, cb), size);
+            rxs.push(rx);
+        }
+        builder.clear_pending_callbacks(42);
+        assert!(builder.request.is_none());
+        assert!(builder.callbacks.is_empty());
+        for rx in rxs {
+            assert_eq!(rx.try_recv().unwrap(), (true, true));
+        }
+    }
+
+    #[test]
+    fn test_peer_transferring_leader_flag_and_propose_dropped_mapping() {
+        let dir = tempfile::Builder::new()
+            .prefix("transfer-flag")
+            .tempdir()
+            .unwrap();
+        let engines = engine_test::new_temp_engine(&dir);
+        let (region_scheduler, _region_rx) = tikv_util::worker::dummy_scheduler();
+        let (fetch_scheduler, _fetch_rx) = tikv_util::worker::dummy_scheduler();
+
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        region.mut_region_epoch().set_version(1);
+        region.mut_region_epoch().set_conf_ver(1);
+        for id in [1, 2, 3] {
+            let mut p = metapb::Peer::default();
+            p.set_id(id);
+            p.set_store_id(id);
+            region.mut_peers().push(p);
+        }
+        let cfg = Config::default();
+        let (tx, mut fsm) = PeerFsm::create(
+            1,
+            &cfg,
+            region_scheduler,
+            fetch_scheduler,
+            engines,
+            &region,
+            false,
+            &RaftMetrics::new(true),
+        )
+        .unwrap();
+
+        fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
+        let flag = fsm.peer.transferring_leader.clone();
+        assert!(!flag.load(Ordering::Acquire));
+
+        let transferee = region.get_peers()[1].clone();
+        fsm.peer.transfer_leader(&transferee);
+        assert_eq!(fsm.peer.raft_group.raft.lead_transferee, Some(2));
+        assert!(flag.load(Ordering::Acquire));
+
+        // During leader transfer, ProposalDropped maps to NotLeader.
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(1);
+        req.mut_header().set_peer(region.get_peers()[0].clone());
+        req.mut_header()
+            .set_region_epoch(region.get_region_epoch().clone());
+        let mut put = PutRequest::default();
+        put.set_key(b"k".to_vec());
+        put.set_value(b"v".to_vec());
+        let mut r = Request::default();
+        r.set_cmd_type(CmdType::Put);
+        r.set_put(put);
+        req.mut_requests().push(r);
+        let err = fsm
+            .peer
+            .raft_group
+            .propose(vec![], req.write_to_bytes().unwrap())
+            .unwrap_err();
+        assert!(matches!(err, raft::Error::ProposalDropped));
+        let mapped: errorpb::Error = Error::from_raft_propose_with_uncommitted_size(
+            1,
+            err,
+            fsm.peer.is_leader()
+                && fsm.peer.raft_group.raft.lead_transferee.is_none()
+                && fsm
+                    .peer
+                    .raft_group
+                    .raft
+                    .prs()
+                    .get(fsm.peer.peer_id())
+                    .is_some(),
+        )
+        .into();
+        assert!(mapped.has_not_leader(), "{:?}", mapped);
+
+        // Tick past election timeout so raft-rs aborts the transfer and
+        // `post_raft_group_tick` clears the shared atomic flag.
+        for _ in 0..=cfg.raft_election_timeout_ticks + 2 {
+            fsm.peer.raft_group.tick();
+            fsm.peer.post_raft_group_tick();
+        }
+        assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Unread commands drained on PeerFsm::drop are tagged rejected_before_append.
+        let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+        let cb = Callback::write(Box::new(move |resp| {
+            cb_tx
+                .send((
+                    resp.rejected_before_append,
+                    resp.response
+                        .get_header()
+                        .get_error()
+                        .has_region_not_found(),
+                ))
+                .unwrap();
+        }));
+        tx.force_send(PeerMsg::RaftCommand(Box::new(RaftCommand::new(req, cb))))
+            .unwrap();
+        drop(fsm);
+        assert_eq!(cb_rx.try_recv().unwrap(), (true, true));
     }
 }

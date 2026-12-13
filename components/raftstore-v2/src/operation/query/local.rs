@@ -875,6 +875,7 @@ mod tests {
                 txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::default())),
                 txn_ext: txn_ext.clone(),
                 read_progress: read_progress.clone(),
+                transferring_leader: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_remove: false,
                 wait_data: false,
                 track_ver: TrackVer::new(),

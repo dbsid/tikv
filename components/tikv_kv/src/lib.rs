@@ -299,6 +299,10 @@ impl WriteData {
 pub enum WriteEvent {
     Proposed,
     Committed,
+    /// The write was rejected strictly before appending to Raft and is
+    /// guaranteed never to commit. Emitted only when subscribed with
+    /// `EVENT_REJECTED_BEFORE_APPEND`.
+    RejectedBeforeAppend(Error),
     /// The write is either aborted or applied.
     Finished(Result<()>),
 }
@@ -306,6 +310,7 @@ pub enum WriteEvent {
 impl WriteEvent {
     pub const EVENT_PROPOSED: u8 = 1;
     pub const EVENT_COMMITTED: u8 = 1 << 1;
+    pub const EVENT_REJECTED_BEFORE_APPEND: u8 = 1 << 2;
     pub const ALL_EVENTS: u8 = Self::EVENT_PROPOSED | Self::EVENT_COMMITTED;
     pub const BASIC_EVENT: u8 = 0;
 
@@ -323,6 +328,11 @@ impl WriteEvent {
     #[inline]
     pub fn subscribed_committed(ev: u8) -> bool {
         ev & Self::EVENT_COMMITTED != 0
+    }
+
+    #[inline]
+    pub fn subscribed_rejected_before_append(ev: u8) -> bool {
+        ev & Self::EVENT_REJECTED_BEFORE_APPEND != 0
     }
 }
 
@@ -363,6 +373,10 @@ pub struct SnapContext<'a> {
     /// remaining duration, rather than reconstructing a fresh timeout
     /// window from `pb_ctx.max_execution_duration_ms`.
     pub deadline: Option<tikv_util::deadline::Deadline>,
+    /// If true, synchronous local snapshot acquisition returns `None` while the
+    /// region leader is transferring leadership so write fast paths fall back
+    /// before installing memory locks.
+    pub reject_if_transferring_leader: bool,
 }
 
 /// Engine defines the common behaviour for a storage engine type.
@@ -832,6 +846,7 @@ pub fn write<E: Engine>(
         loop {
             match res.next().await {
                 Some(WriteEvent::Finished(res)) => return Some(res),
+                Some(WriteEvent::RejectedBeforeAppend(err)) => return Some(Err(err)),
                 Some(_) => (),
                 None => return None,
             }

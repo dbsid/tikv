@@ -52,6 +52,12 @@ pub struct ReadResponse<S: Snapshot> {
 #[derive(Debug)]
 pub struct WriteResponse {
     pub response: RaftCmdResponse,
+
+    /// Set to `true` only when raftstore rejects a write command strictly
+    /// before appending it to the Raft log. Consumers can treat such errors as
+    /// guaranteed uncommitted even when the error variant (e.g. `StaleCommand`
+    /// or `RegionNotFound`) would otherwise be ambiguous post-append.
+    pub rejected_before_append: bool,
 }
 
 // Peer's internal stat, for test purpose only
@@ -176,6 +182,16 @@ where
     }
 
     pub fn invoke_with_response(self, resp: RaftCmdResponse) {
+        self.invoke_with_response_inner(resp, false);
+    }
+
+    /// Invokes the callback for a request rejected strictly before appending
+    /// to Raft, tagging `WriteResponse::rejected_before_append = true`.
+    pub fn invoke_rejected_before_append(self, resp: RaftCmdResponse) {
+        self.invoke_with_response_inner(resp, true);
+    }
+
+    fn invoke_with_response_inner(self, resp: RaftCmdResponse, rejected_before_append: bool) {
         match self {
             Callback::None => (),
             Callback::Read { cb, .. } => {
@@ -187,7 +203,10 @@ where
                 cb(resp);
             }
             Callback::Write { cb, .. } => {
-                let resp = WriteResponse { response: resp };
+                let resp = WriteResponse {
+                    response: resp,
+                    rejected_before_append,
+                };
                 cb(resp);
             }
             #[cfg(any(test, feature = "testexport"))]
@@ -269,6 +288,13 @@ pub trait WriteCallback: ErrorCallback {
 
 pub trait ErrorCallback: Send {
     fn report_error(self, err: RaftCmdResponse);
+    #[inline]
+    fn report_rejected_before_append(self, err: RaftCmdResponse)
+    where
+        Self: Sized,
+    {
+        self.report_error(err);
+    }
     fn is_none(&self) -> bool;
 }
 
@@ -277,6 +303,13 @@ impl<C: ErrorCallback> ErrorCallback for Vec<C> {
     fn report_error(self, err: RaftCmdResponse) {
         for cb in self {
             cb.report_error(err.clone());
+        }
+    }
+
+    #[inline]
+    fn report_rejected_before_append(self, err: RaftCmdResponse) {
+        for cb in self {
+            cb.report_rejected_before_append(err.clone());
         }
     }
 
@@ -386,6 +419,11 @@ impl<S: Snapshot> ErrorCallback for Callback<S> {
     #[inline]
     fn report_error(self, err: RaftCmdResponse) {
         self.invoke_with_response(err);
+    }
+
+    #[inline]
+    fn report_rejected_before_append(self, err: RaftCmdResponse) {
+        self.invoke_rejected_before_append(err);
     }
 
     #[inline]
