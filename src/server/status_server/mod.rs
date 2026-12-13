@@ -774,11 +774,7 @@ where
         let is_plaintext = self.security_config.cert_path.is_empty()
             && self.security_config.key_path.is_empty()
             && self.security_config.ca_path.is_empty();
-        let fast_raft = if is_plaintext {
-            self.fast_raft.clone()
-        } else {
-            None
-        };
+        let fast_raft = self.fast_raft.clone();
         let fast_raft_gate = Arc::clone(&self.fast_raft_gate);
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -828,7 +824,7 @@ where
                                 | (&Method::GET, "/debug/pprof/profile")
                         );
 
-                        if should_check_cert && !check_cert(security_config, x509) {
+                        if should_check_cert && !check_cert(security_config, x509.clone()) {
                             return Ok(make_response(
                                 StatusCode::FORBIDDEN,
                                 "certificate role error",
@@ -921,7 +917,12 @@ where
                             }
                             (Method::GET, FAST_RAFT_STREAM_PATH) => {
                                 if let Some(cfg) = fast_raft {
-                                    handle_upgrade_request(req, router, cfg, fast_raft_gate)
+                                    // A status probe may omit its certificate. A TLS Raft
+                                    // connection always needs a verified peer certificate.
+                                    if !is_plaintext && x509.is_none() {
+                                        return Ok(make_response(StatusCode::FORBIDDEN, "client certificate required"));
+                                    }
+                                    handle_upgrade_request(req, router, cfg, fast_raft_gate, x509).await
                                 } else {
                                     is_unknown_path = true;
                                     Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
@@ -969,7 +970,11 @@ where
             && !self.security_config.key_path.is_empty()
             && !self.security_config.ca_path.is_empty()
         {
-            let tls_incoming = tls_incoming(self.security_config.clone(), incoming)?;
+            let tls_incoming = tls_incoming(
+                self.security_config.clone(),
+                incoming,
+                self.fast_raft.is_some(),
+            )?;
             let server = Server::builder(tls_incoming);
             self.start_serve(server);
         } else {
@@ -1203,13 +1208,17 @@ fn ip_address_from_bytes(bytes: &[u8]) -> Option<IpAddr> {
     }
 }
 
-fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
+fn tls_acceptor(security_config: &SecurityConfig, fast_raft: bool) -> Result<SslAcceptor> {
     let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls())?;
     acceptor.set_ca_file(&security_config.ca_path)?;
     acceptor.set_certificate_chain_file(&security_config.cert_path)?;
     acceptor.set_private_key_file(&security_config.key_path, SslFiletype::PEM)?;
     if !security_config.cert_allowed_cn.is_empty() || !security_config.cert_allowed_san.is_empty() {
         acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+    } else if fast_raft {
+        // Request and validate client certificates. Only the Raft upgrade
+        // needs a certificate in the absence of a status-server allowlist.
+        acceptor.set_verify(SslVerifyMode::PEER);
     }
     Ok(acceptor.build())
 }
@@ -1217,12 +1226,13 @@ fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
 fn tls_incoming(
     security_config: Arc<SecurityConfig>,
     mut incoming: AddrIncoming,
+    fast_raft: bool,
 ) -> Result<impl Accept<Conn = SslStream<AddrStream>, Error = std::io::Error>> {
-    let mut context = tls_acceptor(&security_config)?.into_context();
+    let mut context = tls_acceptor(&security_config, fast_raft)?.into_context();
     let mut cert_last_modified_time = None;
     let mut handle_ssl_error = move |context: &mut SslContext| {
         match security_config.is_modified(&mut cert_last_modified_time) {
-            Ok(true) => match tls_acceptor(&security_config) {
+            Ok(true) => match tls_acceptor(&security_config, fast_raft) {
                 Ok(acceptor) => {
                     *context = acceptor.into_context();
                 }

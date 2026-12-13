@@ -1199,15 +1199,11 @@ async fn start<S, R>(
             return;
         }
 
-        let sec_cfg = back_end.builder.security_mgr.get_config();
-        let is_plaintext = sec_cfg.ca_path.is_empty()
-            && sec_cfg.cert_path.is_empty()
-            && sec_cfg.key_path.is_empty();
         let (fast_raft_enabled, cluster_id) = {
             let cfg = back_end.builder.cfg.value();
             (cfg.fast_raft_enabled(), cfg.cluster_id)
         };
-        let mut res = if is_plaintext && fast_raft_enabled {
+        let mut res = if fast_raft_enabled {
             if let Some(status_addr) = back_end
                 .builder
                 .resolver
@@ -1224,6 +1220,7 @@ async fn start<S, R>(
                     conn_id,
                     addr.clone(),
                     status_addr.clone(),
+                    back_end.builder.security_mgr.get_config().clone(),
                     back_end.queue.clone(),
                     back_end.builder.cfg.clone(),
                     back_end.builder.router.clone(),
@@ -2278,7 +2275,9 @@ mod tests {
         // pushed while `AsyncRaftSender` is blocked on gRPC `poll_ready` with a
         // full buffer (`C-05`).
         assert!(!queue.register_disconnect_waker(&waker));
-        queue.push((RaftMessage::default(), Instant::now())).unwrap();
+        queue
+            .push((RaftMessage::default(), Instant::now()))
+            .unwrap();
         queue.notify();
         assert_eq!(counter.0.load(Ordering::SeqCst), 0);
 

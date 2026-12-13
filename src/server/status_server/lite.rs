@@ -71,7 +71,7 @@ impl Server {
             && !self.security_config.key_path.is_empty()
             && !self.security_config.ca_path.is_empty()
         {
-            let tls_incoming = tls_incoming(self.security_config.clone(), incoming)?;
+            let tls_incoming = tls_incoming(self.security_config.clone(), incoming, false)?;
             let server = HyperSrv::builder(tls_incoming);
             self.start_serve(server);
         } else {

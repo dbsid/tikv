@@ -1683,19 +1683,22 @@ where
             };
             if self.core.config.server.fast_raft_enabled() {
                 if let Some(servers) = self.servers.as_ref() {
-                    status_server.set_fast_raft(FastRaftServerConfig::new(
-                        self.core.config.server.cluster_id,
-                        servers.raft_server.id(),
-                        Arc::new(DefaultGrpcMessageFilter::new(
-                            self.core.config.server.reject_messages_on_memory_ratio,
-                        )),
-                        self.core
-                            .config
-                            .server
-                            .max_grpc_send_msg_len
-                            .saturating_mul(2)
-                            .max(64 * 1024 * 1024),
-                    ));
+                    status_server.set_fast_raft(
+                        FastRaftServerConfig::new(
+                            self.core.config.server.cluster_id,
+                            servers.raft_server.id(),
+                            Arc::new(DefaultGrpcMessageFilter::new(
+                                self.core.config.server.reject_messages_on_memory_ratio,
+                            )),
+                            self.core
+                                .config
+                                .server
+                                .max_grpc_send_msg_len
+                                .saturating_mul(2)
+                                .max(64 * 1024 * 1024),
+                        )
+                        .with_pd_client(self.pd_client.clone()),
+                    );
                     self.fast_raft_gate = Some(status_server.fast_raft_gate());
                 }
             }

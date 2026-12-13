@@ -140,6 +140,27 @@ service latency, then inspect the read and write stages for the selected stores.
   raftstore-v2 can clean up existing peer-removal records; this hint does not
   add the store to the connection tombstone block list.
 
+### Fast Raft
+
+- `fast_raft.rs` upgrades an HTTP/1.1 connection on the status port to the
+  `tikv-raft-v1` framing protocol. `server.enable-fast-raft` defaults to on
+  for embedded TiKV and off for standalone TiKV.
+- When the cluster uses TLS, `fast_raft/transport.rs` authenticates the
+  status endpoint using the cluster CA and the advertised DNS name or IP.
+  The sender presents the store certificate. Both the HTTP upgrade and the
+  subsequent Raft frames and keepalives use the same TLS session. Failed
+  negotiation falls back to the existing secure gRPC channel. Plain TCP is
+  reserved for clusters with no TLS configuration.
+- For TLS upgrades the status server requires a valid client certificate,
+  including when no CN or SAN allowlist is configured. The receiving store
+  checks the source store against PD once per upgrade, with a one-second
+  timeout, then compares the advertised store host to the certificate SAN.
+  Each message must name the same source store. Issue certificates with
+  both server and client usages. Use separate host identities per store
+  because a shared host or wildcard SAN can authorize multiple stores.
+- The TLS receive path uses the async stream tracked by `FastRaftGate`.
+  Preserve pause, shutdown, memory limits and per-frame deadlines.
+
 ### Status and diagnostics
 
 - `status_server/mod.rs` exposes HTTP endpoints for config, metrics, profiles,
@@ -194,6 +215,9 @@ service latency, then inspect the read and write stages for the selected stores.
 
 - gRPC service metrics and request-duration tracking
 - raft transport rejection and memory-pressure signals
+- `tikv_server_fast_raft_mtls_messages_total{direction="tx"|"rx"}` counts
+  messages after an encrypted batch write completes or an authenticated batch
+  reaches the receiver's dispatch path. Keepalives and gRPC traffic are excluded.
 - raft address-resolution success, failure, tombstone, and not-found counters;
   retryable not-found warnings are emitted immediately and then rate limited
   per store while the counters continue to record every attempt
