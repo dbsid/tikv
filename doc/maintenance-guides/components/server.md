@@ -120,6 +120,9 @@ High-risk config contracts:
 - Forwarded third-party logs must not expose credentials. Keep Azure SDK
   request-log sanitization intact, and exclude Authorization values and SAS
   signatures from custom authentication and error diagnostics.
+- Both server variants pass the PD client to the status server when Fast
+  Raft is enabled. The TLS upgrade requires this client to check the source
+  store before dispatch. See [Fast Raft](../src/server.md#fast-raft).
 - Service pause/resume must stay consistent with the small control plane in
   `components/service`.
 

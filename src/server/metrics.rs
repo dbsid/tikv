@@ -479,6 +479,14 @@ lazy_static! {
         "Total number of raft messages received"
     )
     .unwrap();
+    static ref FAST_RAFT_MTLS_MESSAGES: IntCounterVec = register_int_counter_vec!(
+        "tikv_server_fast_raft_mtls_messages_total",
+        "Fast Raft messages written to or received from an authenticated TLS stream",
+        &["direction"]
+    )
+    .unwrap();
+    pub static ref FAST_RAFT_MTLS_TX: IntCounter = FAST_RAFT_MTLS_MESSAGES.with_label_values(&["tx"]);
+    pub static ref FAST_RAFT_MTLS_RX: IntCounter = FAST_RAFT_MTLS_MESSAGES.with_label_values(&["rx"]);
     pub static ref RAFT_MESSAGE_BATCH_SIZE: Histogram = register_histogram!(
         "tikv_server_raft_message_batch_size",
         "Raft messages batch size",

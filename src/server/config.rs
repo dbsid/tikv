@@ -276,16 +276,16 @@ pub struct Config {
     /// some regions haven't completed leader transfer.
     pub graceful_shutdown_timeout: ReadableDuration,
 
-    // Server labels to specify some attributes about this server.
-    #[online_config(skip)]
-    pub labels: HashMap<String, String>,
-
-    /// Enables the plaintext raw-TCP `fast_raft` transport (`Upgrade:
-    /// tikv-raft-v1`) on `status_addr`. Defaults to `None` (enabled
-    /// automatically only in embedded TiKV deployments and disabled by
-    /// default in standalone `tikv-server`).
+    /// Enables `fast_raft` on `status_addr` (HTTP/1.1 upgrade, with mutual
+    /// TLS when cluster certificates are configured). Defaults to enabled
+    /// in embedded TiKV deployments and disabled in standalone `tikv-server`.
     #[online_config(skip)]
     pub enable_fast_raft: Option<bool>,
+
+    // Keep labels after all scalar fields. TOML 0.5 cannot serialize a
+    // scalar setting after the [server.labels] table.
+    #[online_config(skip)]
+    pub labels: HashMap<String, String>,
 
     #[doc(hidden)]
     #[serde(skip_serializing)]
@@ -763,6 +763,23 @@ mod tests {
         cfg.validate().unwrap();
         cfg.labels.insert("k2".to_owned(), "v2?".to_owned());
         cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_fast_raft_with_store_labels_roundtrip() {
+        for enabled in [Some(true), Some(false), None] {
+            let mut config = Config::default();
+            config.labels.insert("host".into(), "node1".into());
+            config.enable_fast_raft = enabled;
+
+            let last = toml::to_string(&config).unwrap();
+            let parsed: Config = toml::from_str(&last).unwrap();
+            assert_eq!(parsed.labels, config.labels);
+            assert_eq!(parsed.enable_fast_raft, enabled);
+            if let Some(value) = enabled {
+                assert_eq!(parsed.fast_raft_enabled(), value);
+            }
+        }
     }
 
     #[test]

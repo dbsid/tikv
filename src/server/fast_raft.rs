@@ -2,13 +2,14 @@
 
 //! Low-latency raw-TCP binary framing transport for `BatchRaftMessage` streams.
 //!
-//! Negotiated via HTTP/1.1 `Upgrade: tikv-raft-v1` on TiKV's existing plaintext
-//! status port when TLS is disabled and `server.fast_raft_enabled()` is true.
+//! Negotiated via HTTP/1.1 `Upgrade: tikv-raft-v1` on TiKV's status port.
+//! With cluster TLS, the upgrade and all frames use the same mTLS session.
+//! A peer's certificate must cover the host recorded for its store in PD.
 //! Eliminates gRPC C-core HTTP/2 framing, `CompletionQueue` hops, and
 //! single-in-flight `ClientCStreamSender::poll_ready` head-of-line blocking
 //! while preserving identical Raft message delivery, cluster-ID and store-ID
 //! validation, `RaftGrpcMessageFilter` enforcement, metrics, and automatic
-//! fallback to standard gRPC `batch_raft` on TLS, older peers, or any handshake
+//! fallback to standard gRPC `batch_raft` on older peers or any handshake
 //! failure.
 //!
 //! Wire format after `101 Switching Protocols`:
@@ -16,6 +17,8 @@
 //! BatchRaftMessage]`.   A zero-length frame (`len == 0`) is a bidirectional
 //! keepalive ping/pong:   RX echoes `[0u8; 4]` back to TX so TX detects
 //! half-close and network   blackholes within seconds.
+
+mod transport;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -37,9 +40,12 @@ use kvproto::{
     raft_serverpb::{RaftMessage, RaftSnapshotData},
     tikvpb::BatchRaftMessage,
 };
+use openssl::x509::X509;
+use pd_client::PdClient;
 use protobuf::{Clear, Message};
 use raft::{SnapshotStatus, eraftpb::MessageType};
 use raftstore::store::metrics::MESSAGE_RECV_BY_STORE;
+use security::SecurityConfig;
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -49,6 +55,7 @@ use tikv_util::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use self::transport::Transport;
 use crate::server::{
     Config,
     metrics::*,
@@ -496,6 +503,7 @@ pub struct FastRaftServerConfig {
     pub store_id: u64,
     pub raft_message_filter: Arc<dyn RaftGrpcMessageFilter>,
     pub max_frame_len: usize,
+    pd_client: Option<Arc<dyn PdClient>>,
 }
 
 impl FastRaftServerConfig {
@@ -515,7 +523,31 @@ impl FastRaftServerConfig {
             store_id,
             raft_message_filter,
             max_frame_len: configured.clamp(MIN_MAX_FRAME_LEN, MAX_FRAME_LEN_CAP),
+            pd_client: None,
         }
+    }
+
+    pub fn with_pd_client(mut self, client: Arc<dyn PdClient>) -> Self {
+        self.pd_client = Some(client);
+        self
+    }
+
+    async fn verify_source(&self, cert: &X509, source: Option<u64>) -> bool {
+        let (Some(id), Some(pd)) = (source, self.pd_client.as_ref()) else {
+            return false;
+        };
+        if id == 0 || id == self.store_id {
+            return false;
+        }
+        // One asynchronous lookup per authenticated upgrade, never per batch.
+        let Ok(Ok(store)) =
+            tokio::time::timeout(Duration::from_secs(1), pd.get_store_async(id)).await
+        else {
+            return false;
+        };
+        store.get_id() == id
+            && store.get_state() != kvproto::metapb::StoreState::Tombstone
+            && transport::matches_store(cert, store.get_address())
     }
 }
 
@@ -527,11 +559,12 @@ pub enum FastRaftConnectError {
 
 /// Validates and upgrades an HTTP/1.1 request to a `tikv-raft-v1` binary
 /// stream.
-pub fn handle_upgrade_request<R>(
+pub(crate) async fn handle_upgrade_request<R>(
     req: Request<Body>,
     router: R,
     cfg: FastRaftServerConfig,
     gate: Arc<FastRaftGate>,
+    peer_cert: Option<X509>,
 ) -> hyper::Result<Response<Body>>
 where
     R: RaftExtension + Send + 'static,
@@ -605,6 +638,15 @@ where
             .unwrap());
     };
 
+    let mtls = peer_cert.is_some();
+    if let Some(cert) = peer_cert {
+        if !cfg.verify_source(&cert, source_store_id).await {
+            return Ok(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::from("source store identity not verified"))
+                .unwrap());
+        }
+    }
     let max_frame_len_hdr = cfg.max_frame_len.to_string();
     tokio::spawn(async move {
         let upgraded = match tokio::time::timeout(RX_UPGRADE_TIMEOUT, hyper::upgrade::on(req)).await
@@ -629,6 +671,7 @@ where
 
         info!(
             "fast_raft stream established";
+            "mtls" => mtls,
             "source_store_id" => ?source_store_id,
             "store_id" => cfg.store_id,
         );
@@ -675,8 +718,15 @@ where
                 };
                 drop(_upgrade_guard);
                 let _rx_guard = rx_guard;
-                serve_async_stream(upgraded, source_store_id, router, cfg, Arc::clone(&gate))
-                    .await;
+                serve_async_stream(
+                    upgraded,
+                    source_store_id,
+                    router,
+                    cfg,
+                    Arc::clone(&gate),
+                    mtls,
+                )
+                .await;
             }
         }
     });
@@ -1018,6 +1068,7 @@ async fn serve_async_stream<S, R>(
     router: R,
     cfg: FastRaftServerConfig,
     gate: Arc<FastRaftGate>,
+    mtls: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
     R: RaftExtension,
@@ -1109,6 +1160,16 @@ async fn serve_async_stream<S, R>(
         if gate.is_stopped_or_paused() {
             break;
         }
+        let len = batch_msg.get_msgs().len();
+        if mtls
+            && batch_msg
+                .get_msgs()
+                .iter()
+                .any(|msg| Some(msg.get_from_peer().get_store_id()) != source_store_id)
+        {
+            warn!("fast_raft source store mismatch"; "source_store_id" => ?source_store_id);
+            break;
+        }
         if !dispatch_batch(
             cfg.store_id,
             &router,
@@ -1118,6 +1179,9 @@ async fn serve_async_stream<S, R>(
         ) {
             break;
         }
+        if mtls {
+            FAST_RAFT_MTLS_RX.inc_by(len as u64);
+        }
     }
     info!("fast_raft async rx stream closed"; "source_store_id" => ?source_store_id);
 }
@@ -1125,13 +1189,14 @@ async fn serve_async_stream<S, R>(
 /// Opens a `tikv-raft-v1` upgraded TCP connection to a peer store's status
 /// address, returning the established stream and the peer's advertised max
 /// frame length.
-pub fn connect_fast_raft_stream(
+fn connect_fast_raft_stream(
     status_addr: &str,
     cluster_id: u64,
     self_store_id: u64,
     target_store_id: u64,
     timeout: Duration,
-) -> Result<(TcpStream, usize), FastRaftConnectError> {
+    security: &SecurityConfig,
+) -> Result<(Transport, usize), FastRaftConnectError> {
     let deadline = Instant::now() + timeout;
     let sock_addrs: Vec<_> = status_addr
         .to_socket_addrs()
@@ -1155,7 +1220,9 @@ pub fn connect_fast_raft_stream(
                 break 'outer;
             }
             let remaining_addrs = (sock_addrs.len() - idx) as u32;
-            let per_addr = (rem / remaining_addrs).max(Duration::from_millis(100)).min(rem);
+            let per_addr = (rem / remaining_addrs)
+                .max(Duration::from_millis(100))
+                .min(rem);
             match TcpStream::connect_timeout(sa, per_addr) {
                 Ok(s) => {
                     stream = Some(s);
@@ -1180,7 +1247,7 @@ pub fn connect_fast_raft_stream(
             break;
         }
     }
-    let mut stream = match stream {
+    let stream = match stream {
         Some(s) => s,
         None => {
             return Err(FastRaftConnectError::Fallback(format!(
@@ -1203,6 +1270,8 @@ pub fn connect_fast_raft_stream(
         .set_write_timeout(Some(rem))
         .map_err(FastRaftConnectError::Io)?;
 
+    let mut stream = Transport::new(stream, status_addr, security, deadline)
+        .map_err(|e| FastRaftConnectError::Fallback(e.to_string()))?;
     let req = format!(
         "GET {FAST_RAFT_STREAM_PATH} HTTP/1.1\r\n\
          Host: {status_addr}\r\n\
@@ -1228,6 +1297,7 @@ pub fn connect_fast_raft_stream(
             )));
         }
         stream
+            .socket()
             .set_read_timeout(Some(rem))
             .map_err(FastRaftConnectError::Io)?;
         let max_peek = tmp.len().min(HANDSHAKE_MAX_HEADER_BYTES - resp.len());
@@ -1303,10 +1373,13 @@ pub fn connect_fast_raft_stream(
         )));
     }
 
+    stream.finish_handshake();
     stream
+        .socket()
         .set_read_timeout(None)
         .map_err(FastRaftConnectError::Io)?;
     stream
+        .socket()
         .set_write_timeout(Some(SEND_WRITE_TIMEOUT))
         .map_err(FastRaftConnectError::Io)?;
     Ok((stream, peer_max_frame_len))
@@ -1719,7 +1792,7 @@ impl Drop for FastTxDispatcherPool {
 }
 
 struct FastTxInner<R> {
-    stream: TcpStream,
+    stream: Transport,
     pending: Vec<u8>,
     pending_off: usize,
     wire_buf: Vec<u8>,
@@ -1812,6 +1885,13 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         true
     }
 
+    fn record_sent(&self) {
+        // batch_msgs stays intact until any nonblocking remainder is written.
+        if matches!(self.stream, Transport::Mtls(_)) {
+            FAST_RAFT_MTLS_TX.inc_by(self.batch_msgs.get_msgs().len() as u64);
+        }
+    }
+
     fn drain_pending_nonblocking(&mut self) -> FlushOutcome {
         while self.pending_off < self.pending.len() {
             match self.stream.write(&self.pending[self.pending_off..]) {
@@ -1844,6 +1924,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
                 }
             }
         }
+        self.record_sent();
         self.pending.clear();
         self.pending_off = 0;
         self.maybe_shrink_tx_bufs();
@@ -1854,7 +1935,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         if self.pending_off >= self.pending.len() {
             return true;
         }
-        if let Err(e) = self.stream.set_nonblocking(false) {
+        if let Err(e) = self.stream.socket().set_nonblocking(false) {
             warn!(
                 "fast_raft tx set_nonblocking(false) failed";
                 "store_id" => self.store_id,
@@ -1864,7 +1945,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             return false;
         }
         let res = self.stream.write_all(&self.pending[self.pending_off..]);
-        if let Err(e) = self.stream.set_nonblocking(true) {
+        if let Err(e) = self.stream.socket().set_nonblocking(true) {
             warn!(
                 "fast_raft tx set_nonblocking(true) failed";
                 "store_id" => self.store_id,
@@ -1875,6 +1956,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         }
         match res {
             Ok(()) => {
+                self.record_sent();
                 self.pending.clear();
                 self.pending_off = 0;
                 self.maybe_shrink_tx_bufs();
@@ -1916,19 +1998,17 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         let mut batch_size = 0usize;
         let mut full = false;
 
-        // Drain split_pending first (in exact FIFO order), then overflowing, then queue.
+        // Drain split_pending first (in exact FIFO order), then overflowing, then
+        // queue.
         while self.batch.len() < max_batch {
             let next_msg = if let Some(m) = self.split_pending.pop_front() {
                 (m, true)
             } else if let Some(m) = self.overflowing.take() {
                 (m, false)
             } else if let Some(raw) = queue.try_pop() {
-                let Some(m) = filter_snapshot_msg(
-                    raw,
-                    &self.router,
-                    &self.snap_scheduler,
-                    &self.peer_addr,
-                ) else {
+                let Some(m) =
+                    filter_snapshot_msg(raw, &self.router, &self.snap_scheduler, &self.peer_addr)
+                else {
                     continue;
                 };
                 (m, false)
@@ -2017,7 +2097,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
                 "len" => payload_len,
                 "peer_max_frame_len" => self.peer_max_frame_len,
             );
-            let _ = self.stream.shutdown(Shutdown::Both);
+            let _ = self.stream.socket().shutdown(Shutdown::Both);
             record_fallback_cache(self.store_id, &self.status_addr);
             self.router.report_store_unreachable(self.store_id);
             self.batch_msgs.clear();
@@ -2068,6 +2148,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
                 }
             }
         }
+        self.record_sent();
         self.maybe_shrink_tx_bufs();
 
         if let Some(new_cfg) = self.cfg_tracker.any_new() {
@@ -2085,7 +2166,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         if !self.drain_pending_blocking() {
             return false;
         }
-        if let Err(e) = self.stream.set_nonblocking(false) {
+        if let Err(e) = self.stream.socket().set_nonblocking(false) {
             warn!(
                 "fast_raft tx set_nonblocking(false) failed";
                 "store_id" => self.store_id,
@@ -2095,7 +2176,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             return false;
         }
         let res = self.stream.write_all(&[0u8; 4]);
-        if let Err(e) = self.stream.set_nonblocking(true) {
+        if let Err(e) = self.stream.socket().set_nonblocking(true) {
             warn!(
                 "fast_raft tx set_nonblocking(true) failed";
                 "store_id" => self.store_id,
@@ -2333,6 +2414,7 @@ pub(crate) fn spawn_fast_raft_sender<R>(
     conn_id: usize,
     peer_addr: String,
     status_addr: String,
+    security: SecurityConfig,
     queue: Arc<Queue>,
     cfg_track: Arc<VersionTrack<Config>>,
     router: R,
@@ -2355,6 +2437,7 @@ where
             self_store_id,
             store_id,
             Duration::from_secs(2),
+            &security,
         ) {
             Ok(res) => res,
             Err(FastRaftConnectError::Fallback(reason)) => {
@@ -2380,11 +2463,11 @@ where
         };
 
         if tx.is_canceled() || queue.is_disconnected() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = stream.socket().shutdown(Shutdown::Both);
             return;
         }
 
-        if let Err(e) = stream.set_nonblocking(true) {
+        if let Err(e) = stream.socket().set_nonblocking(true) {
             warn!(
                 "fast_raft set_nonblocking failed, falling back to gRPC";
                 "store_id" => store_id,
@@ -2397,6 +2480,7 @@ where
 
         info!(
             "fast_raft tx stream established";
+            "mtls" => matches!(stream, Transport::Mtls(_)),
             "store_id" => store_id,
             "conn_id" => conn_id,
             "status_addr" => %status_addr,
@@ -2408,7 +2492,7 @@ where
         let cfg = cfg_track.value().clone();
         let max_batch = cfg.raft_msg_max_batch_size.max(1);
         let now = Instant::now();
-        let shutdown_sock = stream.try_clone().ok();
+        let shutdown_sock = stream.socket().try_clone().ok();
 
         let handle = Arc::new(FastTxHandle {
             inner: Mutex::new(FastTxInner {
@@ -2543,8 +2627,7 @@ where
                         }
                         IDLE_HEARTBEAT_INTERVAL
                     } else {
-                        (IDLE_HEARTBEAT_INTERVAL - elapsed)
-                            .min(ACTIVE_PING_INTERVAL - ping_elapsed)
+                        (IDLE_HEARTBEAT_INTERVAL - elapsed).min(ACTIVE_PING_INTERVAL - ping_elapsed)
                     }
                 };
 
@@ -2647,6 +2730,211 @@ mod tests {
         ));
     }
 
+    struct TestPd;
+
+    impl PdClient for TestPd {
+        fn get_store_async(&self, id: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
+            use kvproto::metapb::{Store, StoreState};
+            Box::pin(async move {
+                let mut store = Store::default();
+                store.set_id(id);
+                store.set_address("127.0.0.1:20160".to_owned());
+                match id {
+                    1 => {}
+                    3 => store.set_address("wrong-store.invalid:20160".to_owned()),
+                    4 => store.set_state(StoreState::Tombstone),
+                    5 => store.set_address("LOCALHOST:20160".to_owned()),
+                    6 => futures::future::pending().await,
+                    _ => store.clear_id(),
+                }
+                Ok(store)
+            })
+        }
+    }
+
+    fn start_tls_status(
+        security: &SecurityConfig,
+        router: CollectRouter,
+    ) -> crate::server::status_server::StatusServer<CollectRouter> {
+        use crate::{config::ConfigController, server::status_server::StatusServer};
+        let mut server = StatusServer::new(
+            1,
+            ConfigController::default(),
+            Arc::new(security.clone()),
+            router,
+            None,
+            service::service_manager::GrpcServiceManager::dummy(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        server.set_fast_raft(
+            FastRaftServerConfig::new(42, 2, Arc::new(DefaultGrpcMessageFilter::new(0.0)), 0)
+                .with_pd_client(Arc::new(TestPd)),
+        );
+        server.start("127.0.0.1:0".to_owned()).unwrap();
+        server
+    }
+
+    #[test]
+    fn test_mtls_upgrade_authentication() {
+        use openssl::ssl::{SslConnector, SslMethod};
+        let security = test_util::new_security_cfg(None, None);
+        let router = CollectRouter::default();
+        let server = start_tls_status(&security, router.clone());
+        let addr = server.listening_addr().to_string();
+        let timeout = Duration::from_secs(3);
+        let connect = |id| connect_fast_raft_stream(&addr, 42, id, 2, timeout, &security);
+
+        // No plaintext Fast Raft transport is available on a TLS status port.
+        assert!(
+            connect_fast_raft_stream(&addr, 42, 1, 2, timeout, &SecurityConfig::default()).is_err()
+        );
+        // Certificate configuration errors fail closed before HTTP upgrade.
+        let mut missing_key = security.clone();
+        missing_key.key_path.clear();
+        assert!(matches!(
+            connect_fast_raft_stream(&addr, 42, 1, 2, timeout, &missing_key),
+            Err(FastRaftConnectError::Fallback(_))
+        ));
+
+        // This certificate has no SAN for the name used by this client.
+        let socket = TcpStream::connect(&addr).unwrap();
+        assert!(
+            Transport::new(
+                socket,
+                "wrong-store.invalid:20180",
+                &security,
+                Instant::now() + timeout,
+            )
+            .is_err()
+        );
+
+        // The status server may serve probes without client credentials,
+        // but must still require an authenticated client for a Raft upgrade.
+        let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        connector.set_ca_file(&security.ca_path).unwrap();
+        let connector = connector.build();
+        let request = |path: &str| {
+            let tcp = TcpStream::connect(&addr).unwrap();
+            tcp.set_read_timeout(Some(timeout)).unwrap();
+            let mut stream = connector.connect("127.0.0.1", tcp).unwrap();
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\n\
+                 Upgrade: {FAST_RAFT_UPGRADE_NAME}\r\n{HEADER_CLUSTER_ID}: 42\r\n\
+                 {HEADER_SOURCE_STORE_ID}: 1\r\n{HEADER_TARGET_STORE_ID}: 2\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = [0; 12];
+            stream.read_exact(&mut response).unwrap();
+            response
+        };
+        assert_eq!(&request("/status"), b"HTTP/1.1 200");
+        assert_eq!(&request(FAST_RAFT_STREAM_PATH), b"HTTP/1.1 403");
+
+        // Reject missing, local, mismatched, tombstoned, unknown and timed-out
+        // source identities even for a CA-signed client.
+        for id in [0, 2, 3, 4, 99, 6] {
+            assert!(
+                matches!(
+                    connect(id),
+                    Err(FastRaftConnectError::Fallback(s)) if s.contains("403")
+                ),
+                "source store {id}"
+            );
+        }
+
+        // The advertised DNS SAN is matched case-insensitively. The stream
+        // must remain encrypted after HTTP upgrade, including keepalives.
+        let (mut stream, _) = connect(5).unwrap();
+        assert!(matches!(stream, Transport::Mtls(_)));
+        stream.socket().set_read_timeout(Some(timeout)).unwrap();
+        stream.write_all(&[0; 4]).unwrap();
+        let mut pong = [1u8; 4];
+        stream.read_exact(&mut pong).unwrap();
+        assert_eq!(pong, [0; 4]);
+
+        // If the source changes, close the stream before feeding any message
+        // from this batch, including those preceding the mismatched message.
+        let mut batch = BatchRaftMessage::default();
+        for id in [5, 1] {
+            let mut msg = RaftMessage::default();
+            msg.mut_from_peer().set_store_id(id);
+            msg.mut_to_peer().set_store_id(2);
+            batch.msgs.push(msg);
+        }
+        let payload = batch.write_to_bytes().unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        match stream.read(&mut pong) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert!(!matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )),
+        }
+        assert!(router.msgs.lock().unwrap().is_empty());
+        server.stop();
+    }
+
+    #[test]
+    fn test_mtls_sender_roundtrip() {
+        let mut security = test_util::new_security_cfg(None, None);
+        security.cert_allowed_cn.insert("tikv-server".to_owned());
+        security.cert_allowed_san.insert("127.0.0.1".to_owned());
+        let router = CollectRouter::default();
+        let server = start_tls_status(&security, router.clone());
+        let addr = server.listening_addr().to_string();
+        let queue = Arc::new(Queue::with_capacity(64));
+        let (snap_sched, _snap_rx) = tikv_util::worker::dummy_scheduler();
+        let tx_before = FAST_RAFT_MTLS_TX.get();
+        let rx_before = FAST_RAFT_MTLS_RX.get();
+        let rx = spawn_fast_raft_sender(
+            42,
+            1,
+            2,
+            0,
+            "127.0.0.1:20160".to_owned(),
+            addr,
+            security,
+            queue.clone(),
+            Arc::new(VersionTrack::new(Config::default())),
+            router.clone(),
+            snap_sched,
+        );
+        for id in 1..=12 {
+            let mut msg = RaftMessage::default();
+            msg.set_region_id(id);
+            msg.mut_from_peer().set_store_id(1);
+            msg.mut_to_peer().set_store_id(2);
+            // Exercise payloads spanning multiple TLS records.
+            msg.set_start_key(vec![id as u8; 32 * 1024]);
+            queue.push((msg, Instant::now())).unwrap();
+            queue.notify();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while FAST_RAFT_MTLS_RX.get() < rx_before + 12 || FAST_RAFT_MTLS_TX.get() < tx_before + 12 {
+            assert!(
+                Instant::now() < deadline,
+                "mTLS Raft messages not delivered"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(FAST_RAFT_MTLS_RX.get(), rx_before + 12);
+        assert_eq!(FAST_RAFT_MTLS_TX.get(), tx_before + 12);
+        assert_eq!(router.msgs.lock().unwrap().len(), 12);
+        for (n, msg) in router.msgs.lock().unwrap().iter().enumerate() {
+            assert_eq!(msg.get_region_id(), n as u64 + 1);
+            assert_eq!(msg.get_start_key(), vec![n as u8 + 1; 32 * 1024].as_slice());
+        }
+        queue.disconnect_for_test();
+        assert!(futures::executor::block_on(rx).unwrap() == RaftCallRes::Disconnected);
+        server.stop();
+    }
+
     #[test]
     fn test_fast_raft_roundtrip_and_fallback() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2684,7 +2972,7 @@ mod tests {
                         let g = g.clone();
                         async move {
                             if req.uri().path() == FAST_RAFT_STREAM_PATH {
-                                handle_upgrade_request(req, r, c, g)
+                                handle_upgrade_request(req, r, c, g, None).await
                             } else {
                                 Ok(Response::builder()
                                     .status(StatusCode::NOT_FOUND)
@@ -2702,29 +2990,37 @@ mod tests {
         });
 
         let addr_str = addr.to_string();
+        let connect = |cluster, target| {
+            connect_fast_raft_stream(
+                &addr_str,
+                cluster,
+                1,
+                target,
+                Duration::from_secs(2),
+                &SecurityConfig::default(),
+            )
+        };
 
         // 1. Cluster ID mismatch must return Fallback (403 Forbidden).
-        let bad_cluster =
-            connect_fast_raft_stream(&addr_str, cluster_id + 1, 1, 2, Duration::from_secs(2));
+        let bad_cluster = connect(cluster_id + 1, 2);
         assert!(matches!(
             bad_cluster,
             Err(FastRaftConnectError::Fallback(_))
         ));
 
         // 2. Target store ID mismatch must return Fallback (409 Conflict).
-        let mismatch =
-            connect_fast_raft_stream(&addr_str, cluster_id, 1, 999, Duration::from_secs(2));
+        let mismatch = connect(cluster_id, 999);
         assert!(matches!(mismatch, Err(FastRaftConnectError::Fallback(_))));
 
         // 3. Valid upgrade + negotiated max_frame_len + bidirectional keepalive pong +
         //    batch delivery.
-        let (mut stream, peer_max_frame_len) =
-            connect_fast_raft_stream(&addr_str, cluster_id, 1, 2, Duration::from_secs(2)).unwrap();
+        let (mut stream, peer_max_frame_len) = connect(cluster_id, 2).unwrap();
         assert_eq!(peer_max_frame_len, cfg.max_frame_len);
 
         // Send a 0-length keepalive and verify RX echoes [0; 4] pong.
         stream.write_all(&[0u8; 4]).unwrap();
         stream
+            .socket()
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut pong = [1u8; 4];
@@ -2762,14 +3058,12 @@ mod tests {
 
         // 4. Pause rejects new upgrades with 503 (Fallback).
         gate.set_paused(true);
-        let paused_res =
-            connect_fast_raft_stream(&addr_str, cluster_id, 1, 2, Duration::from_secs(2));
+        let paused_res = connect(cluster_id, 2);
         assert!(matches!(paused_res, Err(FastRaftConnectError::Fallback(_))));
         gate.set_paused(false);
 
         // 5. Message with wrong to_store_id must close the stream and NOT be fed.
-        let (mut stream2, _) =
-            connect_fast_raft_stream(&addr_str, cluster_id, 1, 2, Duration::from_secs(2)).unwrap();
+        let (mut stream2, _) = connect(cluster_id, 2).unwrap();
         let mut bad_batch = BatchRaftMessage::default();
         let mut bad = RaftMessage::default();
         bad.set_region_id(999);
@@ -2946,7 +3240,7 @@ mod tests {
                         let g = g.clone();
                         async move {
                             if req.uri().path() == FAST_RAFT_STREAM_PATH {
-                                handle_upgrade_request(req, r, c, g)
+                                handle_upgrade_request(req, r, c, g, None).await
                             } else {
                                 Ok(Response::builder()
                                     .status(StatusCode::NOT_FOUND)
@@ -2976,6 +3270,7 @@ mod tests {
             0,
             "127.0.0.1:20160".to_owned(),
             addr.to_string(),
+            SecurityConfig::default(),
             queue.clone(),
             cfg_track,
             router.clone(),
@@ -2993,7 +3288,10 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while router.msgs.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "zero-batch message not delivered");
+            assert!(
+                Instant::now() < deadline,
+                "zero-batch message not delivered"
+            );
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(router.msgs.lock().unwrap()[0].get_region_id(), 123);
@@ -3071,7 +3369,8 @@ mod tests {
         let make_msg = |rid: u64, unestimated_len: usize| {
             let mut m = RaftMessage::default();
             m.set_region_id(rid);
-            m.mut_merge_target().set_start_key(vec![b'x'; unestimated_len]);
+            m.mut_merge_target()
+                .set_start_key(vec![b'x'; unestimated_len]);
             m
         };
         for rid in 1..=6u64 {
@@ -3079,7 +3378,7 @@ mod tests {
         }
         let (snap_sched, _snap_rx) = tikv_util::worker::dummy_scheduler();
         let mut inner = FastTxInner {
-            stream: client,
+            stream: Transport::Plain(client),
             pending: Vec::new(),
             pending_off: 0,
             wire_buf: Vec::with_capacity(1024),
