@@ -303,6 +303,8 @@ where
 {
     fn drop(&mut self) {
         self.peer.stop();
+        let region_id = self.region_id();
+        self.batch_req_builder.clear_pending_callbacks(region_id);
         let mut raft_messages_size = 0;
         while let Ok(msg) = self.receiver.try_recv() {
             let callback = match msg {
@@ -317,7 +319,7 @@ where
 
             let mut err = errorpb::Error::default();
             err.set_message("region is not found".to_owned());
-            err.mut_region_not_found().set_region_id(self.region_id());
+            err.mut_region_not_found().set_region_id(region_id);
             let mut resp = RaftCmdResponse::default();
             resp.mut_header().set_error(err);
             callback.invoke_rejected_before_append(resp);
@@ -734,6 +736,25 @@ where
             return Some((req, cb));
         }
         None
+    }
+
+    fn clear_pending_callbacks(&mut self, region_id: u64) {
+        self.batch_req_size = 0;
+        self.has_proposed_cb = false;
+        self.propose_checked = None;
+        self.request = None;
+        self.lock_cf_keys.clear();
+        if self.callbacks.is_empty() {
+            return;
+        }
+        let mut err = errorpb::Error::default();
+        err.set_message("region is not found".to_owned());
+        err.mut_region_not_found().set_region_id(region_id);
+        let mut resp = RaftCmdResponse::default();
+        resp.mut_header().set_error(err);
+        for cb in self.callbacks.drain(..) {
+            cb.invoke_rejected_before_append(resp.clone());
+        }
     }
 }
 
@@ -4433,6 +4454,9 @@ where
         // Mark itself `PendingRemoveReason::ReadyToDestroy` to represent that this peer
         // is ready to be removed.
         self.fsm.peer.pending_remove = Some(PendingRemoveReason::ReadyToDestroy);
+        self.fsm
+            .batch_req_builder
+            .clear_pending_callbacks(self.region_id());
 
         // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
         self.fsm.peer.disable_apply_unpersisted_log(0);
@@ -8559,6 +8583,42 @@ mod tests {
             for rx in rxs {
                 assert_eq!(rx.try_recv().unwrap(), expected);
             }
+        }
+
+        // Buffered commands that were delayed by `cmd_batch` and never built/proposed
+        // must also be rejected before append with `RegionNotFound` when cleared on
+        // peer destroy / `PeerFsm::drop`.
+        let mut builder = BatchRaftCmdRequestBuilder::<KvTestEngine>::new();
+        let mut rxs = Vec::new();
+        for key in [b"k3".as_slice(), b"k4".as_slice()] {
+            let mut req = RaftCmdRequest::default();
+            let mut put = PutRequest::default();
+            put.set_key(key.to_vec());
+            put.set_value(b"v".to_vec());
+            let mut r = Request::default();
+            r.set_cmd_type(CmdType::Put);
+            r.set_put(put);
+            req.mut_requests().push(r);
+            let size = req.compute_size();
+            let (tx, rx) = mpsc::channel();
+            let cb = Callback::write(Box::new(move |resp| {
+                tx.send((
+                    resp.rejected_before_append,
+                    resp.response
+                        .get_header()
+                        .get_error()
+                        .has_region_not_found(),
+                ))
+                .unwrap();
+            }));
+            builder.add(RaftCommand::new(req, cb), size);
+            rxs.push(rx);
+        }
+        builder.clear_pending_callbacks(42);
+        assert!(builder.request.is_none());
+        assert!(builder.callbacks.is_empty());
+        for rx in rxs {
+            assert_eq!(rx.try_recv().unwrap(), (true, true));
         }
     }
 
