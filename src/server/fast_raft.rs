@@ -540,14 +540,17 @@ impl FastRaftServerConfig {
             return false;
         }
         // One asynchronous lookup per authenticated upgrade, never per batch.
-        let Ok(Ok(store)) =
+        let Ok(Ok(mut store)) =
             tokio::time::timeout(Duration::from_secs(1), pd.get_store_async(id)).await
         else {
             return false;
         };
+        // Bind the certificate to the address the Raft resolver dials for this
+        // store (`peer_address`, falling back to `address`), so both agree on
+        // which host the source store is.
         store.get_id() == id
             && store.get_state() != kvproto::metapb::StoreState::Tombstone
-            && transport::matches_store(cert, store.get_address())
+            && transport::matches_store(cert, &pd_client::take_peer_address(&mut store))
     }
 }
 
@@ -2745,6 +2748,13 @@ mod tests {
                     4 => store.set_state(StoreState::Tombstone),
                     5 => store.set_address("LOCALHOST:20160".to_owned()),
                     6 => futures::future::pending().await,
+                    // `peer_address` differs from `address`: only the former
+                    // identifies the source, as in the Raft resolver.
+                    7 => {
+                        store.set_address("wrong-store.invalid:20160".to_owned());
+                        store.set_peer_address("127.0.0.1:20160".to_owned());
+                    }
+                    8 => store.set_peer_address("wrong-store.invalid:20160".to_owned()),
                     _ => store.clear_id(),
                 }
                 Ok(store)
@@ -2834,8 +2844,9 @@ mod tests {
         assert_eq!(&request(FAST_RAFT_STREAM_PATH), b"HTTP/1.1 403");
 
         // Reject missing, local, mismatched, tombstoned, unknown and timed-out
-        // source identities even for a CA-signed client.
-        for id in [0, 2, 3, 4, 99, 6] {
+        // source identities even for a CA-signed client. Store 8 has a
+        // matching `address` but a mismatched `peer_address`.
+        for id in [0, 2, 3, 8, 4, 99, 6] {
             assert!(
                 matches!(
                     connect(id),
@@ -2844,6 +2855,12 @@ mod tests {
                 "source store {id}"
             );
         }
+
+        // Store 7 has a mismatched `address` but a matching `peer_address`,
+        // the address the Raft resolver dials, so it is accepted.
+        let (stream, _) = connect(7).unwrap();
+        assert!(matches!(stream, Transport::Mtls(_)));
+        drop(stream);
 
         // The advertised DNS SAN is matched case-insensitively. The stream
         // must remain encrypted after HTTP upgrade, including keepalives.
