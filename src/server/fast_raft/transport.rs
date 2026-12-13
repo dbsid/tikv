@@ -10,7 +10,7 @@ use std::{
 };
 
 use openssl::{
-    ssl::{SslConnector, SslFiletype, SslMethod, SslStream, SslVersion},
+    ssl::{SslConnector, SslFiletype, SslMethod, SslMode, SslStream, SslVersion},
     x509::{X509Ref, store::X509StoreBuilder},
 };
 use security::SecurityConfig;
@@ -86,6 +86,9 @@ impl Transport {
         connector.set_cert_store(X509StoreBuilder::new()?.build());
         connector.set_ca_file(&security.ca_path)?;
         connector.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        // FastTxInner copies unsent bytes from `wire_buf` into `pending` on
+        // `WouldBlock` and retries from `pending` across multiple TLS records.
+        connector.set_mode(SslMode::ENABLE_PARTIAL_WRITE | SslMode::ACCEPT_MOVING_WRITE_BUFFER);
         connector.set_certificate_chain_file(&security.cert_path)?;
         connector.set_private_key_file(&security.key_path, SslFiletype::PEM)?;
         connector.check_private_key()?;
@@ -117,7 +120,9 @@ impl Transport {
     pub(super) fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(socket) => socket.peek(buf),
-            Self::Mtls(stream) => stream.ssl_peek(buf).map_err(io::Error::other),
+            Self::Mtls(stream) => stream
+                .ssl_peek(buf)
+                .map_err(|err| err.into_io_error().unwrap_or_else(io::Error::other)),
         }
     }
 }

@@ -1105,7 +1105,10 @@ async fn serve_async_stream<S, R>(
             tokio::select! {
                 biased;
                 _ = &mut notified => break,
-                res = tokio::time::timeout(RX_PONG_WRITE_TIMEOUT, write_half.write_all(&[0u8; 4])) => {
+                res = tokio::time::timeout(RX_PONG_WRITE_TIMEOUT, async {
+                    write_half.write_all(&[0u8; 4]).await?;
+                    write_half.flush().await
+                }) => {
                     match res {
                         Ok(Ok(())) => continue,
                         Ok(Err(e)) => {
@@ -1286,6 +1289,7 @@ fn connect_fast_raft_stream(
     );
     stream
         .write_all(req.as_bytes())
+        .and_then(|_| stream.flush())
         .map_err(FastRaftConnectError::Io)?;
 
     let mut resp = Vec::with_capacity(256);
@@ -1485,6 +1489,7 @@ const MAX_DISPATCH_SLOTS: usize = 64;
 const NUM_DISPATCHERS: usize = 2;
 const DISPATCH_IDLE_PARK: Duration = Duration::from_secs(1);
 
+#[derive(Debug)]
 enum FlushOutcome {
     Empty,
     Sent { has_more: bool },
@@ -1798,6 +1803,7 @@ struct FastTxInner<R> {
     stream: Transport,
     pending: Vec<u8>,
     pending_off: usize,
+    pending_flush: bool,
     wire_buf: Vec<u8>,
     batch_msgs: BatchRaftMessage,
     batch: Vec<(RaftMessage, Instant)>,
@@ -1822,7 +1828,7 @@ struct FastTxInner<R> {
 impl<R: RaftExtension + 'static> FastTxInner<R> {
     #[inline]
     fn has_pending_bytes(&self) -> bool {
-        self.pending_off < self.pending.len()
+        self.pending_off < self.pending.len() || self.pending_flush
     }
 
     #[inline]
@@ -1927,6 +1933,21 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
                 }
             }
         }
+        if let Err(e) = self.stream.flush() {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.pending_flush = true;
+                return FlushOutcome::WouldBlock;
+            }
+            warn!(
+                "fast_raft tx pending flush failed";
+                "store_id" => self.store_id,
+                "status_addr" => %self.status_addr,
+                "err" => ?e,
+            );
+            self.failed = true;
+            return FlushOutcome::Failed;
+        }
+        self.pending_flush = false;
         self.record_sent();
         self.pending.clear();
         self.pending_off = 0;
@@ -1935,7 +1956,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
     }
 
     fn drain_pending_blocking(&mut self) -> bool {
-        if self.pending_off >= self.pending.len() {
+        if !self.has_pending_bytes() {
             return true;
         }
         if let Err(e) = self.stream.socket().set_nonblocking(false) {
@@ -1947,7 +1968,10 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             self.failed = true;
             return false;
         }
-        let res = self.stream.write_all(&self.pending[self.pending_off..]);
+        let res = self
+            .stream
+            .write_all(&self.pending[self.pending_off..])
+            .and_then(|_| self.stream.flush());
         if let Err(e) = self.stream.socket().set_nonblocking(true) {
             warn!(
                 "fast_raft tx set_nonblocking(true) failed";
@@ -1959,6 +1983,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         }
         match res {
             Ok(()) => {
+                self.pending_flush = false;
                 self.record_sent();
                 self.pending.clear();
                 self.pending_off = 0;
@@ -1988,7 +2013,7 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
         {
             return FlushOutcome::Failed;
         }
-        if self.pending_off < self.pending.len() {
+        if self.has_pending_bytes() {
             match self.drain_pending_nonblocking() {
                 FlushOutcome::Empty => {}
                 other => return other,
@@ -2151,6 +2176,22 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
                 }
             }
         }
+        if let Err(e) = self.stream.flush() {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.pending.clear();
+                self.pending_off = 0;
+                self.pending_flush = true;
+                return FlushOutcome::WouldBlock;
+            }
+            warn!(
+                "fast_raft tx flush failed";
+                "store_id" => self.store_id,
+                "status_addr" => %self.status_addr,
+                "err" => ?e,
+            );
+            self.failed = true;
+            return FlushOutcome::Failed;
+        }
         self.record_sent();
         self.maybe_shrink_tx_bufs();
 
@@ -2178,7 +2219,10 @@ impl<R: RaftExtension + 'static> FastTxInner<R> {
             self.failed = true;
             return false;
         }
-        let res = self.stream.write_all(&[0u8; 4]);
+        let res = self
+            .stream
+            .write_all(&[0u8; 4])
+            .and_then(|_| self.stream.flush());
         if let Err(e) = self.stream.socket().set_nonblocking(true) {
             warn!(
                 "fast_raft tx set_nonblocking(true) failed";
@@ -2502,6 +2546,7 @@ where
                 stream,
                 pending: Vec::new(),
                 pending_off: 0,
+                pending_flush: false,
                 wire_buf: Vec::with_capacity(BUF_BASELINE_CAP),
                 batch_msgs: BatchRaftMessage::default(),
                 batch: Vec::with_capacity(max_batch),
@@ -2953,6 +2998,142 @@ mod tests {
     }
 
     #[test]
+    fn test_mtls_nonblocking_backpressure_moving_write_buffer() {
+        use std::net::TcpListener;
+
+        use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVerifyMode};
+
+        let security = test_util::new_security_cfg(None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls()).unwrap();
+        acceptor.set_ca_file(&security.ca_path).unwrap();
+        acceptor
+            .set_certificate_chain_file(&security.cert_path)
+            .unwrap();
+        acceptor
+            .set_private_key_file(&security.key_path, SslFiletype::PEM)
+            .unwrap();
+        acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        let acceptor = acceptor.build();
+
+        let (upgraded_tx, upgraded_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut tls = acceptor.accept(tcp).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut buf).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            write!(
+                tls,
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: {FAST_RAFT_UPGRADE_NAME}\r\n\
+                 {HEADER_MAX_FRAME_LEN}: {}\r\n\r\n",
+                64 * 1024 * 1024
+            )
+            .unwrap();
+            tls.flush().unwrap();
+            upgraded_tx.send(()).unwrap();
+            // Hold off reading so the nonblocking sender fills the socket buffer
+            // and exercises `wire_buf` -> `pending` retry on OpenSSL `SslStream`.
+            resume_rx.recv().unwrap();
+            let mut hdr = [0u8; 4];
+            tls.read_exact(&mut hdr).unwrap();
+            let len = u32::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            tls.read_exact(&mut body).unwrap();
+            let mut batch = BatchRaftMessage::default();
+            batch.merge_from_bytes(&body).unwrap();
+            batch
+        });
+
+        let (stream, peer_max_frame_len) =
+            connect_fast_raft_stream(&addr, 42, 1, 2, Duration::from_secs(3), &security).unwrap();
+        upgraded_rx.recv().unwrap();
+        stream.socket().set_nonblocking(true).unwrap();
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let sndbuf: libc::c_int = 4096;
+            let _ = libc::setsockopt(
+                stream.socket().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &sndbuf as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&sndbuf) as libc::socklen_t,
+            );
+        }
+
+        let router = CollectRouter::default();
+        let (snap_sched, _snap_rx) = tikv_util::worker::dummy_scheduler();
+        let cfg_track = Arc::new(VersionTrack::new(Config::default()));
+        let cfg_tracker = cfg_track
+            .clone()
+            .tracker("test-mtls-backpressure".to_owned());
+        let now = Instant::now();
+        let mut inner = FastTxInner {
+            stream,
+            pending: Vec::new(),
+            pending_off: 0,
+            pending_flush: false,
+            wire_buf: Vec::with_capacity(1024),
+            batch_msgs: BatchRaftMessage::default(),
+            batch: Vec::new(),
+            overflowing: None,
+            split_pending: VecDeque::new(),
+            cfg: cfg_track.value().clone(),
+            cfg_tracker,
+            peer_max_frame_len,
+            router,
+            snap_scheduler: snap_sched,
+            peer_addr: "127.0.0.1:20160".to_owned(),
+            store_id: 2,
+            status_addr: addr,
+            last_activity: now,
+            last_ping_sent: now,
+            ping_inflight_since: None,
+            last_rx_probe: now,
+            fallback_to_grpc: false,
+            failed: false,
+        };
+
+        let queue = Queue::with_capacity(64);
+        let payload = vec![0x5au8; 2 * 1024 * 1024];
+        let mut msg = RaftMessage::default();
+        msg.set_region_id(77);
+        msg.mut_from_peer().set_store_id(1);
+        msg.mut_to_peer().set_store_id(2);
+        msg.set_start_key(payload.clone());
+        queue.push((msg, now)).unwrap();
+
+        let tx_before = FAST_RAFT_MTLS_TX.get();
+        let first = inner.flush_one_batch_nonblocking(&queue);
+        assert!(
+            matches!(first, FlushOutcome::WouldBlock),
+            "expected nonblocking backpressure on 2 MiB mTLS frame, got {first:?}"
+        );
+        resume_tx.send(()).unwrap();
+        assert!(
+            inner.drain_pending_blocking(),
+            "retry from pending buffer failed"
+        );
+        assert!(!inner.failed);
+        assert_eq!(FAST_RAFT_MTLS_TX.get(), tx_before + 1);
+
+        let received = server_thread.join().unwrap();
+        assert_eq!(received.get_msgs().len(), 1);
+        assert_eq!(received.get_msgs()[0].get_region_id(), 77);
+        assert_eq!(received.get_msgs()[0].get_start_key(), payload.as_slice());
+    }
+
+    #[test]
     fn test_fast_raft_roundtrip_and_fallback() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -3398,6 +3579,7 @@ mod tests {
             stream: Transport::Plain(client),
             pending: Vec::new(),
             pending_off: 0,
+            pending_flush: false,
             wire_buf: Vec::with_capacity(1024),
             batch_msgs: BatchRaftMessage::default(),
             batch: Vec::with_capacity(16),
