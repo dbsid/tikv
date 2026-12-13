@@ -423,6 +423,12 @@ pub extern "C" fn tikv_embed_abi_version() -> u32 {
 /// only for the duration of the callback and freed by `tikv-embed` after the
 /// callback returns; the callee must copy any bytes it needs and must not pass
 /// `resp` to [`tikv_embed_free`].
+///
+/// It runs on a `tikv-embed` thread, or synchronously on the submitting thread
+/// when the request completes on its first poll, so it may fire before
+/// [`tikv_embed_submit`] / [`tikv_embed_prewrite_submit`] returns
+/// `TIKV_EMBED_PENDING`. The caller must be ready to receive the completion for
+/// `token` before it submits, and the callback must not block.
 pub type DoneFn = extern "C" fn(token: u64, code: i32, resp: *const u8, resp_len: usize);
 
 /// [`tikv_embed_submit`] or [`tikv_embed_prewrite_submit`] returned before the

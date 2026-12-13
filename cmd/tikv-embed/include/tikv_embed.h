@@ -121,6 +121,12 @@ typedef struct {
 // the duration of the callback and freed by tikv-embed once the callback
 // returns; the callee must copy any bytes it needs and must NOT call
 // tikv_embed_free on resp.
+//
+// The callback runs on a tikv-embed thread, or synchronously on the submitting
+// thread when the request completes on its first poll, so it may fire before
+// tikv_embed_submit / tikv_embed_prewrite_submit returns TIKV_EMBED_PENDING.
+// The caller must be ready to receive the completion for token before it
+// submits, and the callback must not block.
 typedef void (*tikv_embed_done_fn)(uint64_t token, int32_t code,
                                    const uint8_t *resp, size_t resp_len);
 
