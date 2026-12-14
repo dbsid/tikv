@@ -4019,12 +4019,21 @@ impl TikvConfig {
             .optimize_for(&self.raft_store, self.storage.engine == EngineType::RaftKv2);
         if self.storage.block_cache.capacity.is_none() {
             let total_mem = SysQuota::memory_limit_in_bytes();
-            let capacity = if self.storage.engine == EngineType::RaftKv2 {
-                (total_mem as f64) * RAFTSTORE_V2_BLOCK_CACHE_RATE
+            let rate = if self.storage.engine == EngineType::RaftKv2 {
+                RAFTSTORE_V2_BLOCK_CACHE_RATE
             } else {
-                (total_mem as f64) * BLOCK_CACHE_RATE
+                BLOCK_CACHE_RATE
             };
-            self.storage.block_cache.capacity = Some(ReadableSizeOrPercent(capacity as u64));
+            let mut capacity = ((total_mem as f64) * rate) as u64;
+            if let Some(limit) = self.memory_usage_limit {
+                // Keep the implicit default block cache proportional to an
+                // explicit `memory-usage-limit` so embedded deployments that
+                // cap TiKV below 45% of container RAM (P2) do not fail
+                // validation when `storage.block-cache.capacity` is omitted.
+                let capped = ((limit.0 as f64) * (rate / MEMORY_USAGE_LIMIT_RATE)) as u64;
+                capacity = cmp::min(capacity, capped);
+            }
+            self.storage.block_cache.capacity = Some(ReadableSizeOrPercent(capacity));
         }
 
         // Validate for v2.
@@ -7210,6 +7219,20 @@ mod tests {
             cfg.memory_usage_limit.unwrap(),
             ReadableSizeOrPercent(system)
         );
+
+        // Test implicit block_cache.capacity scales proportionally when an explicit
+        // memory_usage_limit is below 45% of system memory (e.g. tidb-one P2 cap).
+        let mut embedded_cfg = TikvConfig::default();
+        let low_limit = cmp::max(system / 4, 256 * MIB);
+        embedded_cfg.memory_usage_limit = Some(ReadableSizeOrPercent(low_limit));
+        embedded_cfg.storage.block_cache.capacity = None;
+        embedded_cfg.validate().unwrap();
+        let expected_cap = ((low_limit as f64) * (BLOCK_CACHE_RATE / MEMORY_USAGE_LIMIT_RATE)) as u64;
+        assert_eq!(
+            embedded_cfg.storage.block_cache.capacity.unwrap().0,
+            expected_cap
+        );
+        assert!(embedded_cfg.storage.block_cache.capacity.unwrap().0 < low_limit);
 
         // Test raftstore.enable-partitioned-raft-kv-compatible-learner.
         let mut cfg = TikvConfig::default();

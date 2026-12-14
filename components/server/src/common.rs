@@ -121,9 +121,12 @@ impl TikvServerCore {
 
         check_system_config(&config);
 
-        if !tikv::server::local::is_embedded() {
-            tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
-        }
+        // Always install the fail-fast panic hook (including in embedded
+        // tidb-one mode): an uncaught panic on a TiKV worker thread (e.g.
+        // unified-read-pool, raftstore, apply) must log a backtrace and exit
+        // instead of silently killing the worker thread and leaving the node
+        // alive as a zombie store.
+        tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
 
         info!(
             "using config";

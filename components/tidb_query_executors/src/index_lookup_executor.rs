@@ -387,6 +387,15 @@ where
         if result.warnings.warning_cnt > 0 {
             mem::swap(&mut result.warnings, &mut output_result.warnings);
         }
+        if output_result.is_drained.is_err() {
+            // Propagate errors immediately before buffering rows or stepping to
+            // TableLookUp. Otherwise, if `state.row_count` already reaches
+            // `table_lookup_batch_size`, transitioning to TableLookUp would
+            // overwrite `output_result.is_drained` with `Ok(Remain)`, dropping
+            // the error (e.g. MeetLock) and later re-polling an already-ended
+            // `ScanExecutor` (`assert!(!self.is_ended)` panic).
+            return Ok(output_result);
+        }
         if self.force_no_index_lookup {
             if !result.logical_rows.is_empty() {
                 self.intermediate_results.push(result);
@@ -460,8 +469,8 @@ where
         };
 
         let mut result = executor.next_batch(scan_rows).await;
-        if let Ok(is_drained) = result.is_drained {
-            if is_drained.stop() {
+        match result.is_drained {
+            Ok(is_drained) if is_drained.stop() => {
                 state
                     .table_scan
                     .as_mut()
@@ -471,6 +480,12 @@ where
                 state.table_scan = None;
                 result.is_drained = Ok(BatchExecIsDrain::Remain);
             }
+            Err(_) => {
+                // `BatchTableScanExecutor` marks `ScanExecutor::is_ended = true`
+                // on error; clear it so a subsequent poll can never re-enter it.
+                state.table_scan = None;
+            }
+            Ok(_) => {}
         }
         Ok(result)
     }
@@ -2587,5 +2602,35 @@ pub mod tests {
         let summary = stats.summary_per_executor[index_lookup.table_scan_child_index];
         assert_eq!(7, summary.num_produced_rows);
         assert_eq!(2, summary.num_iterations);
+    }
+
+    #[test]
+    fn test_index_scan_error_with_full_batch_is_not_swallowed() {
+        // Regression test: when the index scan child returns `Err(...)` together with
+        // rows reaching `table_lookup_batch_size` (which real `ScanExecutor` does on
+        // MeetLock / region error while setting `is_ended = true`), `on_phase_index_scan`
+        // must propagate the error immediately rather than transitioning to TableLookUp
+        // and overwriting `output_result.is_drained` with `Ok(Remain)`.
+        let mut src_results = build_int_array_results(vec![vec![1, 2, 3, 4], vec![5]]);
+        src_results[0].is_drained = Err(other_err!("mock meet lock"));
+        let mut index_lookup = new_index_lookup_executor_for_test(
+            EvalConfig::default_for_test(),
+            src_results,
+            Some(MockTableTaskIterBuilder),
+            int_handle_table_columns(vec![FieldTypeTp::LongLong, FieldTypeTp::String], 0),
+        );
+
+        // scan_rows == 4 matches the 4 rows returned alongside the error.
+        let r = block_on(index_lookup.next_batch(4));
+        assert!(
+            r.is_drained
+                .unwrap_err()
+                .to_string()
+                .contains("mock meet lock")
+        );
+        // Must stay in IndexScan without buffering the failed batch or switching to TableLookUp.
+        let index_state = index_lookup.phase.mut_index_scan_or_err().unwrap();
+        assert!(index_state.results.is_empty());
+        assert_eq!(index_state.row_count, 0);
     }
 }
