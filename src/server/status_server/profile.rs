@@ -113,6 +113,12 @@ pub fn dump_one_heap_profile() -> Result<NamedTempFile, String> {
     Ok(f)
 }
 
+/// Error returned when TiKV's `pprof-rs` `SIGPROF` CPU profiler is requested
+/// inside an embedded `tidb-one` process. `pprof-rs` installs `SIGPROF`
+/// without `SA_ONSTACK` and resets it to `SIG_IGN` on stop, which can crash or
+/// break Go's own CPU profiler.
+pub const EMBEDDED_CPU_PROFILE_DISABLED_MSG: &str = "TiKV CPU profiling (pprof-rs SIGPROF) is disabled in embedded tidb-one mode to protect the Go runtime signal handler; use the TiDB status port /debug/pprof/profile instead";
+
 /// Trigger one cpu profile.
 pub async fn start_one_cpu_profile<F>(
     end: F,
@@ -122,6 +128,9 @@ pub async fn start_one_cpu_profile<F>(
 where
     F: Future<Output = Result<(), String>> + Send + 'static,
 {
+    if crate::server::local::is_embedded() {
+        return Err(EMBEDDED_CPU_PROFILE_DISABLED_MSG.to_owned());
+    }
     let on_start = || {
         let guard = pprof::ProfilerGuardBuilder::default()
             .frequency(frequency)
@@ -362,5 +371,21 @@ mod tests {
         let res = rt.spawn(start_one_cpu_profile(rx, 99, false));
         drop(tx);
         assert_eq!(block_on(res).unwrap().unwrap_err(), "channel canceled");
+    }
+
+    #[test]
+    fn test_cpu_profile_disabled_in_embedded_mode() {
+        let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
+        crate::server::local::enable_embedded();
+        let _cleanup = tikv_util::DeferContext::new(crate::server::local::reset_embedded_for_test);
+
+        let err = block_on(start_one_cpu_profile(
+            futures::future::pending::<Result<(), String>>(),
+            99,
+            false,
+        ))
+        .unwrap_err();
+        assert_eq!(err, EMBEDDED_CPU_PROFILE_DISABLED_MSG);
+        assert!(!*CPU_PROFILE_ACTIVE.lock().unwrap());
     }
 }

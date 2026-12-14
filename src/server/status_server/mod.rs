@@ -387,6 +387,13 @@ where
     }
 
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        if crate::server::local::is_embedded() {
+            info!("reject cpu profile request in embedded mode");
+            return Ok(make_response(
+                StatusCode::NOT_IMPLEMENTED,
+                EMBEDDED_CPU_PROFILE_DISABLED_MSG,
+            ));
+        }
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
@@ -2054,6 +2061,45 @@ mod tests {
         assert_eq!(
             resp.headers().get("Content-Type").unwrap(),
             &mime::IMAGE_SVG.to_string()
+        );
+        status_server.stop();
+    }
+
+    #[test]
+    fn test_pprof_profile_service_disabled_in_embedded_mode() {
+        let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
+        crate::server::local::enable_embedded();
+        let _cleanup = tikv_util::DeferContext::new(crate::server::local::reset_embedded_for_test);
+
+        let mut status_server = StatusServer::new(
+            1,
+            ConfigController::default(),
+            Arc::new(SecurityConfig::default()),
+            MockRouter,
+            None,
+            GrpcServiceManager::dummy(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let addr = "127.0.0.1:0".to_owned();
+        let _ = status_server.start(addr);
+        let client = Client::new();
+        let uri = Uri::builder()
+            .scheme("http")
+            .authority(status_server.listening_addr().to_string().as_str())
+            .path_and_query("/debug/pprof/profile?seconds=60&frequency=99")
+            .build()
+            .unwrap();
+        let handle = status_server
+            .thread_pool
+            .spawn(async move { client.get(uri).await.unwrap() });
+        let resp = block_on(handle).unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
+        assert_eq!(
+            std::str::from_utf8(body.as_ref()).unwrap(),
+            EMBEDDED_CPU_PROFILE_DISABLED_MSG
         );
         status_server.stop();
     }
