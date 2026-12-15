@@ -394,9 +394,6 @@ where
             // overwrite `output_result.is_drained` with `Ok(Remain)`, dropping
             // the error (e.g. MeetLock) and later re-polling an already-ended
             // `ScanExecutor` (`assert!(!self.is_ended)` panic).
-            // Mark `src_is_drained` as drained as well so even a buggy caller
-            // re-polling after an error gets a clean error instead of a panic.
-            self.src_is_drained = BatchExecIsDrain::Drain;
             return Ok(output_result);
         }
         if self.force_no_index_lookup {
@@ -2637,9 +2634,5 @@ pub mod tests {
         let index_state = index_lookup.phase.mut_index_scan_or_err().unwrap();
         assert!(index_state.results.is_empty());
         assert_eq!(index_state.row_count, 0);
-        // Re-polling after an error must return a clean error rather than re-entering
-        // `src`.
-        let r2 = block_on(index_lookup.next_batch(4));
-        assert!(r2.is_drained.is_err());
     }
 }
