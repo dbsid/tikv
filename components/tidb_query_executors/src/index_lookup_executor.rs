@@ -394,6 +394,9 @@ where
             // overwrite `output_result.is_drained` with `Ok(Remain)`, dropping
             // the error (e.g. MeetLock) and later re-polling an already-ended
             // `ScanExecutor` (`assert!(!self.is_ended)` panic).
+            // Mark `src_is_drained` as drained as well so even a buggy caller
+            // re-polling after an error gets a clean error instead of a panic.
+            self.src_is_drained = BatchExecIsDrain::Drain;
             return Ok(output_result);
         }
         if self.force_no_index_lookup {
@@ -2608,9 +2611,10 @@ pub mod tests {
     fn test_index_scan_error_with_full_batch_is_not_swallowed() {
         // Regression test: when the index scan child returns `Err(...)` together with
         // rows reaching `table_lookup_batch_size` (which real `ScanExecutor` does on
-        // MeetLock / region error while setting `is_ended = true`), `on_phase_index_scan`
-        // must propagate the error immediately rather than transitioning to TableLookUp
-        // and overwriting `output_result.is_drained` with `Ok(Remain)`.
+        // MeetLock / region error while setting `is_ended = true`),
+        // `on_phase_index_scan` must propagate the error immediately rather
+        // than transitioning to TableLookUp and overwriting
+        // `output_result.is_drained` with `Ok(Remain)`.
         let mut src_results = build_int_array_results(vec![vec![1, 2, 3, 4], vec![5]]);
         src_results[0].is_drained = Err(other_err!("mock meet lock"));
         let mut index_lookup = new_index_lookup_executor_for_test(
@@ -2628,9 +2632,14 @@ pub mod tests {
                 .to_string()
                 .contains("mock meet lock")
         );
-        // Must stay in IndexScan without buffering the failed batch or switching to TableLookUp.
+        // Must stay in IndexScan without buffering the failed batch or switching to
+        // TableLookUp.
         let index_state = index_lookup.phase.mut_index_scan_or_err().unwrap();
         assert!(index_state.results.is_empty());
         assert_eq!(index_state.row_count, 0);
+        // Re-polling after an error must return a clean error rather than re-entering
+        // `src`.
+        let r2 = block_on(index_lookup.next_batch(4));
+        assert!(r2.is_drained.is_err());
     }
 }

@@ -7223,11 +7223,12 @@ mod tests {
         // Test implicit block_cache.capacity scales proportionally when an explicit
         // memory_usage_limit is below 45% of system memory (e.g. tidb-one P2 cap).
         let mut embedded_cfg = TikvConfig::default();
-        let low_limit = cmp::max(system / 4, 256 * MIB);
+        let low_limit = cmp::min(cmp::max(system / 4, 256 * MIB), system / 2);
         embedded_cfg.memory_usage_limit = Some(ReadableSizeOrPercent(low_limit));
         embedded_cfg.storage.block_cache.capacity = None;
         embedded_cfg.validate().unwrap();
-        let expected_cap = ((low_limit as f64) * (BLOCK_CACHE_RATE / MEMORY_USAGE_LIMIT_RATE)) as u64;
+        let expected_cap =
+            ((low_limit as f64) * (BLOCK_CACHE_RATE / MEMORY_USAGE_LIMIT_RATE)) as u64;
         assert_eq!(
             embedded_cfg.storage.block_cache.capacity.unwrap().0,
             expected_cap
