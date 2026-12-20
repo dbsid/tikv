@@ -29,6 +29,64 @@ lazy_static! {
     static ref THREAD_ARENA_MAP: Mutex<HashMap<ThreadId, (String, usize)>> = Mutex::new(HashMap::new());
 }
 
+lazy_static! {
+    /// Jemalloc arena indices owned by an in-process SQL engine (e.g., TiDB-One
+    /// `tidb-goruntime` workers) that should be excluded from TiKV's allocator
+    /// memory stats and `memory-usage-limit` accounting.
+    static ref EXCLUDED_ARENAS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+}
+
+pub fn register_excluded_arena(arena_idx: u32) {
+    let mut arenas = EXCLUDED_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if !arenas.contains(&arena_idx) {
+        arenas.push(arena_idx);
+    }
+}
+
+pub fn excluded_arenas() -> Vec<u32> {
+    EXCLUDED_ARENAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn read_arena_usize(index: u32, suffix: &str) -> usize {
+    let name = format!("stats.arenas.{}.{}\0", index, suffix);
+    unsafe { tikv_jemalloc_ctl::raw::read::<usize>(name.as_bytes()).unwrap_or(0) }
+}
+
+/// Returns `(allocated, active, resident, mapped, retained)` summed over all
+/// registered excluded (SQL) arenas. Caller must have advanced jemalloc epoch.
+fn excluded_arenas_totals() -> (usize, usize, usize, usize, usize) {
+    let arenas = excluded_arenas();
+    if arenas.is_empty() {
+        return (0, 0, 0, 0, 0);
+    }
+    let page: usize = unsafe { tikv_jemalloc_ctl::raw::read::<usize>(b"arenas.page\0").unwrap_or(4096) };
+    let mut allocated = 0usize;
+    let mut active = 0usize;
+    let mut resident = 0usize;
+    let mut mapped = 0usize;
+    let mut retained = 0usize;
+    for idx in arenas {
+        let small = read_arena_usize(idx, "small.allocated");
+        let large = read_arena_usize(idx, "large.allocated");
+        allocated = allocated.saturating_add(small.saturating_add(large));
+        active = active.saturating_add(read_arena_usize(idx, "pactive").saturating_mul(page));
+        resident = resident.saturating_add(read_arena_usize(idx, "resident"));
+        mapped = mapped.saturating_add(read_arena_usize(idx, "mapped"));
+        retained = retained.saturating_add(read_arena_usize(idx, "retained"));
+    }
+    (allocated, active, resident, mapped, retained)
+}
+
+pub fn fetch_resident_bytes() -> Option<usize> {
+    epoch::advance().ok()?;
+    let total = stats::resident::read().ok()?;
+    let (_, _, excl_resident, _, _) = excluded_arenas_totals();
+    Some(total.saturating_sub(excl_resident))
+}
+
 /// The struct for tracing the statistic of another thread.
 /// The target pointer should be bound to some TLS of another thread, this
 /// structure is just "peeking" it -- with out modifying.
@@ -53,7 +111,7 @@ impl<T: Copy> PeekableRemoteStat<T> {
     /// be accessible.)
     unsafe fn peek(&self) -> Option<T> {
         self.0.map(|nlp| unsafe {
-            core::intrinsics::atomic_load::<T, { core::intrinsics::AtomicOrdering::SeqCst }>(
+            core::intrinsics::atomic_load::<T, { core::intrinsics::AtomicOrdering::SeqCst }, false>(
                 nlp.as_ptr(),
             )
         })
@@ -181,23 +239,27 @@ pub fn fetch_stats() -> Result<Option<AllocStats>, Error> {
     // Stats are cached. Need to advance epoch to refresh.
     epoch::advance()?;
 
+    let (excl_alloc, excl_active, excl_resident, excl_mapped, excl_retained) =
+        excluded_arenas_totals();
+    let allocated = stats::allocated::read()?.saturating_sub(excl_alloc);
+    let active = stats::active::read()?.saturating_sub(excl_active);
+    let metadata = stats::metadata::read()?;
+    let resident = stats::resident::read()?.saturating_sub(excl_resident);
+    let mapped = stats::mapped::read()?.saturating_sub(excl_mapped);
+    let retained = stats::retained::read()?.saturating_sub(excl_retained);
+
     Ok(Some(vec![
-        ("allocated", stats::allocated::read()?),
-        ("active", stats::active::read()?),
-        ("metadata", stats::metadata::read()?),
-        ("resident", stats::resident::read()?),
-        ("mapped", stats::mapped::read()?),
-        ("retained", stats::retained::read()?),
+        ("allocated", allocated),
+        ("active", active),
+        ("metadata", metadata),
+        ("resident", resident),
+        ("mapped", mapped),
+        ("retained", retained),
         (
             "dirty",
-            stats::resident::read()?
-                .saturating_sub(stats::active::read()?)
-                .saturating_sub(stats::metadata::read()?),
+            resident.saturating_sub(active).saturating_sub(metadata),
         ),
-        (
-            "fragmentation",
-            stats::active::read()?.saturating_sub(stats::allocated::read()?),
-        ),
+        ("fragmentation", active.saturating_sub(allocated)),
     ]))
 }
 

@@ -11,11 +11,11 @@ failpoints = ["fail/failpoints"]
 [dependencies]
 async-trait = "0.1"
 
-aws-config = { version = "=1.8.15", features = [], default-features = false }
+aws-config = { version = "1.8.15", features = [], default-features = false }
 aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 # Keep the AWS SDK family pinned so Cargo resolves fixed transitive versions.
-aws-sdk-kms = { version = "=1.103.0", features = [], default-features = false }
-aws-sdk-s3 = { version = "=1.126.0", features = ["rt-tokio"], default-features = false }
+aws-sdk-kms = { version = "1.103.0", features = [], default-features = false }
+aws-sdk-s3 = { version = "1.126.0", features = ["rt-tokio"], default-features = false }
 
 aws-smithy-runtime = { version = "1", features = [ "client", "connector-hyper-0-14-x" ], default-features = false }
 aws-smithy-runtime-api = { version = "1", features = [], default-features = false }

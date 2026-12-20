@@ -14,12 +14,15 @@
 //! server starts, so a normal `tikv-server` is not affected.
 
 use std::{
+    cell::RefCell,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use crossbeam::queue::ArrayQueue;
 
 use futures::future::BoxFuture;
 use kvproto::{
@@ -403,7 +406,7 @@ const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
 struct Registered {
     proto: Mutex<Option<Box<dyn LocalKvService>>>,
-    shards: Vec<Mutex<Vec<Box<dyn LocalKvService>>>>,
+    shards: Vec<ArrayQueue<Box<dyn LocalKvService>>>,
     stopped: AtomicBool,
     active: AtomicUsize,
 }
@@ -412,7 +415,7 @@ impl Registered {
     fn new(service: Box<dyn LocalKvService>) -> Self {
         let mut shards = Vec::with_capacity(POOL_SHARDS);
         for _ in 0..POOL_SHARDS {
-            shards.push(Mutex::new(Vec::new()));
+            shards.push(ArrayQueue::new(MAX_PER_SHARD));
         }
         Self {
             proto: Mutex::new(Some(service)),
@@ -422,12 +425,9 @@ impl Registered {
         }
     }
 
+    #[inline]
     fn checkout(&self, shard: usize) -> Option<Box<dyn LocalKvService>> {
-        if let Some(svc) = self.shards[shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-        {
+        if let Some(svc) = self.shards[shard].pop() {
             return Some(svc);
         }
         self.proto
@@ -437,20 +437,21 @@ impl Registered {
             .map(|p| p.clone_box())
     }
 
+    #[inline]
     fn checkin(&self, shard: usize, svc: Box<dyn LocalKvService>) {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        let mut bucket = self.shards[shard].lock().unwrap_or_else(|e| e.into_inner());
-        if !self.stopped.load(Ordering::Acquire) && bucket.len() < MAX_PER_SHARD {
-            bucket.push(svc);
+        let _ = self.shards[shard].push(svc);
+        if self.stopped.load(Ordering::SeqCst) {
+            while self.shards[shard].pop().is_some() {}
         }
     }
 
     fn clear_pool(&self) {
         *self.proto.lock().unwrap_or_else(|e| e.into_inner()) = None;
         for shard in &self.shards {
-            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            while shard.pop().is_some() {}
         }
     }
 }
@@ -489,10 +490,15 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STORE_ID: AtomicU64 = AtomicU64::new(0);
 static DRAIN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_DRAIN_TIMEOUT_MS);
 static SERVICE: RwLock<Option<Arc<Registered>>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static THREAD_SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (POOL_SHARDS - 1);
+    /// Lock-free Worker-TLS cache holding only a `Weak<Registered>` keyed by
+    /// `GENERATION`, so hot-path calls avoid `SERVICE.read()` while never
+    /// pinning `Registered` or any `LocalKvService` clones past `unregister()`.
+    static TLS_REG: RefCell<(u64, Weak<Registered>)> = const { RefCell::new((0, Weak::new())) };
 }
 
 /// Marks the process as an embedded deployment. Must be called before the
@@ -547,7 +553,9 @@ pub fn register(store_id: u64, service: Box<dyn LocalKvService>) {
     let old = {
         let mut guard = SERVICE.write().unwrap_or_else(|e| e.into_inner());
         STORE_ID.store(store_id, Ordering::SeqCst);
-        guard.replace(reg)
+        let prev = guard.replace(reg);
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        prev
     };
     if let Some(old) = old {
         drain_and_clear(old);
@@ -637,15 +645,39 @@ fn with_service<T>(f: impl FnOnce(&dyn LocalKvService) -> T) -> Option<T> {
     with_service_mut(|s| f(&*s))
 }
 
-fn with_service_mut<T>(f: impl FnOnce(&mut dyn LocalKvService) -> T) -> Option<T> {
-    if !is_ready() {
+#[inline]
+fn get_registered() -> Option<Arc<Registered>> {
+    let generation = GENERATION.load(Ordering::Acquire);
+    if generation == 0 {
         return None;
+    }
+    if let Ok(Some(reg)) = TLS_REG.try_with(|cell| {
+        let cached = cell.borrow();
+        if cached.0 == generation {
+            cached.1.upgrade()
+        } else {
+            None
+        }
+    }) {
+        return Some(reg);
     }
     let reg = SERVICE
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()?
         .clone();
+    let cur_gen = GENERATION.load(Ordering::Acquire);
+    let _ = TLS_REG.try_with(|cell| {
+        *cell.borrow_mut() = (cur_gen, Arc::downgrade(&reg));
+    });
+    Some(reg)
+}
+
+fn with_service_mut<T>(f: impl FnOnce(&mut dyn LocalKvService) -> T) -> Option<T> {
+    if !is_ready() {
+        return None;
+    }
+    let reg = get_registered()?;
     if reg.stopped.load(Ordering::Acquire) {
         return None;
     }
@@ -701,6 +733,7 @@ pub fn unregister() {
     let old = {
         let mut guard = SERVICE.write().unwrap_or_else(|e| e.into_inner());
         STORE_ID.store(0, Ordering::SeqCst);
+        GENERATION.fetch_add(1, Ordering::SeqCst);
         guard.take()
     };
     if let Some(reg) = old {

@@ -56,3 +56,13 @@ pub fn iterate_arena_allocation_stats(_f: impl FnMut(&str, u64, u64, u64)) {}
 pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
     Ok(())
 }
+
+pub fn register_excluded_arena(_arena_idx: u32) {}
+
+pub fn excluded_arenas() -> Vec<u32> {
+    Vec::new()
+}
+
+pub fn fetch_resident_bytes() -> Option<usize> {
+    None
+}
