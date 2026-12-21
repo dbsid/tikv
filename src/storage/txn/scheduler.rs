@@ -133,10 +133,11 @@ pub enum SyncPrewriteOnePcOutcome {
     /// so the client marks `ErrResultUndetermined` and never re-executes 1PC.
     WriteError(String),
     /// Guaranteed-uncommitted pre-apply Raft/region rejection (for example,
-    /// `EpochNotMatch`, `NotLeader`, `ServerIsBusy`, or `ProposalInMergingMode`).
-    /// Zero MVCC writes can commit on any replica, so the caller may safely
-    /// fall back (`WOULD_BLOCK`) to standard `client-go` retry/backoff without
-    /// triggering `ErrResultUndetermined`.
+    /// `EpochNotMatch`, `NotLeader`, `ServerIsBusy`, or
+    /// `ProposalInMergingMode`). Zero MVCC writes can commit on any
+    /// replica, so the caller may safely fall back (`WOULD_BLOCK`) to
+    /// standard `client-go` retry/backoff without triggering
+    /// `ErrResultUndetermined`.
     Fallback,
 }
 
@@ -928,8 +929,19 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     pub fn try_prewrite_one_pc_async(
         &self,
         engine: &mut E,
+        cmd: commands::Prewrite,
+        expected_prev_commit_ts: Option<TimeStamp>,
+        on_done: impl FnOnce(Option<SyncPrewriteOnePcOutcome>) + Send + 'static,
+    ) -> SyncPrewriteOnePcStart {
+        self.try_prewrite_one_pc_async_tracked(engine, cmd, expected_prev_commit_ts, None, on_done)
+    }
+
+    pub fn try_prewrite_one_pc_async_tracked(
+        &self,
+        engine: &mut E,
         mut cmd: commands::Prewrite,
         expected_prev_commit_ts: Option<TimeStamp>,
+        entered_async_write: Option<&std::sync::atomic::AtomicBool>,
         on_done: impl FnOnce(Option<SyncPrewriteOnePcOutcome>) + Send + 'static,
     ) -> SyncPrewriteOnePcStart {
         // Optimistic 1PC prewrites must never skip constraint checks (parity
@@ -1204,6 +1216,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 0
             };
         let async_write_begin = Instant::now();
+        if let Some(entered) = entered_async_write {
+            entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut stream = engine.async_write(&ctx, to_be_write, subscribed, None);
         struct InflightWriteGuards<G, E: Engine, L: LockManager> {
             lock_guards: Option<G>,
@@ -1266,15 +1281,17 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                                 let stats = std::mem::take(&mut stat);
                                 // Isolate callback panics so the future stays alive to await
                                 // `WriteEvent::Finished` and release `guards`.
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                                    cb(Some(SyncPrewriteOnePcOutcome::Committed {
-                                        one_pc_commit_ts,
-                                        stats,
-                                        snapshot_nanos,
-                                        process_nanos,
-                                        async_write_nanos,
-                                    }));
-                                }))
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    move || {
+                                        cb(Some(SyncPrewriteOnePcOutcome::Committed {
+                                            one_pc_commit_ts,
+                                            stats,
+                                            snapshot_nanos,
+                                            process_nanos,
+                                            async_write_nanos,
+                                        }));
+                                    },
+                                ))
                                 .is_err()
                                 {
                                     error!(
@@ -2122,11 +2139,12 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         }
     }
 
-    /// Returns `true` iff `raftstore` guarantees that zero MVCC writes from this
-    /// proposal can ever commit on any replica (`EmptyRequest`, pre-propose
-    /// rejections such as `NotLeader` / `ServerIsBusy` / `ProposalInMergingMode`,
-    /// or `EpochNotMatch` which is either pre-propose or deterministically
-    /// rejected across all replicas before applying).
+    /// Returns `true` iff `raftstore` guarantees that zero MVCC writes from
+    /// this proposal can ever commit on any replica (`EmptyRequest`,
+    /// pre-propose rejections such as `NotLeader` / `ServerIsBusy` /
+    /// `ProposalInMergingMode`, or `EpochNotMatch` which is either
+    /// pre-propose or deterministically rejected across all replicas before
+    /// applying).
     ///
     /// Explicitly excludes `Undetermined`, `StaleCommand`, `RegionNotFound`,
     /// and any unrecognized error, which may fire after a Raft entry has been
