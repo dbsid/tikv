@@ -14,7 +14,7 @@
 //! The C declarations are in `include/tikv_embed.h`.
 
 use std::{
-    ffi::{CStr, OsString, c_char},
+    ffi::{CStr, CString, OsString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
@@ -405,13 +405,90 @@ fn into_raw(buf: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
     }
 }
 
-/// Compiled C ABI version. Checked by embedders via [`tikv_embed_abi_version`].
-pub const TIKV_EMBED_ABI_VERSION: u32 = 4;
+/// Compiled C ABI version. Checked by embedders via [`tikv_embed_abi_version`]
+/// and [`tikv_embed_engine_info`].
+pub const TIKV_EMBED_ABI_VERSION: u32 = 5;
+pub const TIKV_EMBED_API_VERSION: u32 = 1;
+
+pub const TIKV_EMBED_ENGINE_UNKNOWN: u32 = 0;
+pub const TIKV_EMBED_ENGINE_CLASSIC_TIKV: u32 = 1;
+pub const TIKV_EMBED_ENGINE_CSE: u32 = 2;
+
+pub const TIKV_EMBED_CAP_FAST_SYNC_READ: u64 = 1 << 0;
+pub const TIKV_EMBED_CAP_FAST_COP_SYNC: u64 = 1 << 1;
+pub const TIKV_EMBED_CAP_DIRECT_GET: u64 = 1 << 2;
+pub const TIKV_EMBED_CAP_DIRECT_1PC_PREWRITE: u64 = 1 << 3;
+pub const TIKV_EMBED_CAP_HEALTH_FEEDBACK: u64 = 1 << 4;
+pub const TIKV_EMBED_CAP_COP_MAX_KEYS_READ: u64 = 1 << 5;
+pub const TIKV_EMBED_CAP_PREWRITE_PHASE_CODES: u64 = 1 << 6;
+
+const ENGINE_NAME_CSTR: &[u8] = b"tikv\0";
+const ENGINE_CAPABILITIES: u64 = TIKV_EMBED_CAP_FAST_SYNC_READ
+    | TIKV_EMBED_CAP_FAST_COP_SYNC
+    | TIKV_EMBED_CAP_DIRECT_GET
+    | TIKV_EMBED_CAP_DIRECT_1PC_PREWRITE
+    | TIKV_EMBED_CAP_HEALTH_FEEDBACK
+    | TIKV_EMBED_CAP_COP_MAX_KEYS_READ;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TikvEmbedEngineInfo {
+    pub abi_version: u32,
+    pub api_version: u32,
+    pub engine_kind: u32,
+    pub info_size: u32,
+    pub ctx_size: u32,
+    pub sync_meta_size: u32,
+    pub capabilities: u64,
+    pub engine_name: *const c_char,
+    pub engine_git_hash: *const c_char,
+}
+
+fn engine_git_hash_ptr() -> *const c_char {
+    static GIT_HASH: OnceLock<CString> = OnceLock::new();
+    GIT_HASH
+        .get_or_init(|| {
+            let raw = option_env!("TIKV_BUILD_GIT_HASH")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("unknown");
+            CString::new(raw).unwrap_or_else(|_| CString::new("unknown").unwrap())
+        })
+        .as_ptr()
+}
 
 /// Returns the compiled C ABI version (`TIKV_EMBED_ABI_VERSION`).
 #[unsafe(no_mangle)]
 pub extern "C" fn tikv_embed_abi_version() -> u32 {
     TIKV_EMBED_ABI_VERSION
+}
+
+/// Populates `*out` with static compile-time identity, ABI layout sizes, and
+/// supported capability flags of the linked Classic TiKV static library.
+///
+/// # Safety
+///
+/// `out` must be null or point to writable `TikvEmbedEngineInfo` memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tikv_embed_engine_info(out: *mut TikvEmbedEngineInfo) -> i32 {
+    if out.is_null() {
+        return TIKV_EMBED_BAD_REQUEST;
+    }
+    let info = TikvEmbedEngineInfo {
+        abi_version: TIKV_EMBED_ABI_VERSION,
+        api_version: TIKV_EMBED_API_VERSION,
+        engine_kind: TIKV_EMBED_ENGINE_CLASSIC_TIKV,
+        info_size: std::mem::size_of::<TikvEmbedEngineInfo>() as u32,
+        ctx_size: std::mem::size_of::<TikvEmbedCtx>() as u32,
+        sync_meta_size: std::mem::size_of::<TikvEmbedSyncMeta>() as u32,
+        capabilities: ENGINE_CAPABILITIES,
+        engine_name: ENGINE_NAME_CSTR.as_ptr().cast::<c_char>(),
+        engine_git_hash: engine_git_hash_ptr(),
+    };
+    unsafe {
+        *out = info;
+    }
+    TIKV_EMBED_OK
 }
 
 /// Borrowed-buffer completion callback of [`tikv_embed_submit`] and
@@ -447,6 +524,9 @@ pub const TIKV_EMBED_WRITE_CONFLICT: i32 = 9;
 /// [`tikv_embed_prewrite_submit`] completed an optimistic 1PC commit via the
 /// async completion callback; `resp` holds 64 bytes (`8 × u64 LE` metadata).
 pub const TIKV_EMBED_PREWRITE_OK: i32 = 10;
+pub const TIKV_EMBED_PRE_SUBMIT_ERROR: i32 = 11;
+pub const TIKV_EMBED_UNDETERMINED: i32 = 12;
+pub const TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING: i32 = 13;
 
 pub const TIKV_EMBED_PESS_RES_EMPTY: u8 = 0;
 pub const TIKV_EMBED_PESS_RES_VALUE: u8 = 1;
@@ -2004,22 +2084,14 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
 ///
 /// `req` must point to `req_len` readable bytes during the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tikv_embed_submit(
-    req: *const u8,
-    req_len: usize,
-    token: u64,
-) -> i32 {
+pub unsafe extern "C" fn tikv_embed_submit(req: *const u8, req_len: usize, token: u64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         tikv_embed_submit_inner(req, req_len, token)
     }))
     .unwrap_or(TIKV_EMBED_ERROR)
 }
 
-unsafe fn tikv_embed_submit_inner(
-    req: *const u8,
-    req_len: usize,
-    token: u64,
-) -> i32 {
+unsafe fn tikv_embed_submit_inner(req: *const u8, req_len: usize, token: u64) -> i32 {
     let _sync_guard = SyncActiveGuard::enter();
     let Some(&done) = DONE.get() else {
         return TIKV_EMBED_UNAVAILABLE;
@@ -2568,9 +2640,52 @@ mod tests {
         let submit = |bytes: &[u8], token: u64| -> i32 {
             unsafe { tikv_embed_submit(bytes.as_ptr(), bytes.len(), token) }
         };
+        assert_eq!(tikv_embed_abi_version(), 5);
         assert_eq!(tikv_embed_abi_version(), TIKV_EMBED_ABI_VERSION);
-        // Invalid --labels / --capacity must return BAD_REQUEST (never abort across extern "C")
-        // and leave STATE_IDLE so subsequent calls do not return ALREADY_STARTED.
+        assert_eq!(
+            unsafe { tikv_embed_engine_info(std::ptr::null_mut()) },
+            TIKV_EMBED_BAD_REQUEST
+        );
+        let mut engine_info = std::mem::MaybeUninit::<TikvEmbedEngineInfo>::zeroed();
+        assert_eq!(
+            unsafe { tikv_embed_engine_info(engine_info.as_mut_ptr()) },
+            TIKV_EMBED_OK
+        );
+        let engine_info = unsafe { engine_info.assume_init() };
+        assert_eq!(engine_info.abi_version, 5);
+        assert_eq!(engine_info.api_version, TIKV_EMBED_API_VERSION);
+        assert_eq!(engine_info.engine_kind, TIKV_EMBED_ENGINE_CLASSIC_TIKV);
+        assert_eq!(
+            engine_info.info_size,
+            std::mem::size_of::<TikvEmbedEngineInfo>() as u32
+        );
+        assert_eq!(
+            engine_info.ctx_size,
+            std::mem::size_of::<TikvEmbedCtx>() as u32
+        );
+        assert_eq!(
+            engine_info.sync_meta_size,
+            std::mem::size_of::<TikvEmbedSyncMeta>() as u32
+        );
+        assert_ne!(
+            engine_info.capabilities & TIKV_EMBED_CAP_COP_MAX_KEYS_READ,
+            0
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(engine_info.engine_name) }
+                .to_str()
+                .unwrap(),
+            "tikv"
+        );
+        assert!(
+            !unsafe { CStr::from_ptr(engine_info.engine_git_hash) }
+                .to_str()
+                .unwrap()
+                .is_empty()
+        );
+        // Invalid --labels / --capacity must return BAD_REQUEST (never abort across
+        // extern "C") and leave STATE_IDLE so subsequent calls do not return
+        // ALREADY_STARTED.
         let bad_label = CString::new("--labels=badlabel").unwrap();
         let bad_argv = [bad_label.as_ptr()];
         assert_eq!(
@@ -2597,7 +2712,8 @@ mod tests {
         let garbage = [0xffu8; 4];
         assert_eq!(submit(&garbage, 3), TIKV_EMBED_BAD_REQUEST);
 
-        // Asynchronous submission returns PENDING immediately and invokes the callback once.
+        // Asynchronous submission returns PENDING immediately and invokes the callback
+        // once.
         DONE_CALLS.lock().unwrap().clear();
         let start = Instant::now();
         for token in 10..20 {
@@ -2623,8 +2739,8 @@ mod tests {
         }
         drop(done);
 
-        // Zero-protobuf fast Get ABI (V1 & V2): hit (inline), missing, heap overflow, and
-        // WOULD_BLOCK.
+        // Zero-protobuf fast Get ABI (V1 & V2): hit (inline), missing, heap overflow,
+        // and WOULD_BLOCK.
         {
             let c_ctx = TikvEmbedCtx {
                 region_id: 1,
@@ -3497,9 +3613,14 @@ mod tests {
             );
             let (code, data) = wait_done_token(9003);
             assert_eq!(code, TIKV_EMBED_ERROR);
-            assert!(std::str::from_utf8(&data).unwrap().contains("stale command"));
+            assert!(
+                std::str::from_utf8(&data)
+                    .unwrap()
+                    .contains("stale command")
+            );
 
-            // Panicking future before on_done must deliver TIKV_EMBED_ERROR without hanging.
+            // Panicking future before on_done must deliver TIKV_EMBED_ERROR without
+            // hanging.
             let m_panic = pack_mut(b"panic_before_done", b"v1");
             assert_eq!(
                 unsafe {
@@ -3535,7 +3656,8 @@ mod tests {
             let (code, _) = wait_done_token(9004);
             assert_eq!(code, TIKV_EMBED_ERROR);
 
-            // Panic after on_done on first poll must still return PENDING (no double completion).
+            // Panic after on_done on first poll must still return PENDING (no double
+            // completion).
             let m_panic_after = pack_mut(b"panic_after_done", b"v1");
             assert_eq!(
                 unsafe {
