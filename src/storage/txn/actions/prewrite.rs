@@ -3419,7 +3419,9 @@ pub mod tests {
         // and `try_one_pc = true` (as client-go does on 1PC transactions), `try_one_pc`
         // takes precedence and MUST still set `lock.use_one_pc = true` and increment
         // `cm.has_one_pc_locks()` so RC reads cannot bypass the lock.
-        let mut engine = crate::storage::kv::TestEngineBuilder::new().build().unwrap();
+        let mut engine = crate::storage::kv::TestEngineBuilder::new()
+            .build()
+            .unwrap();
         let cm = ConcurrencyManager::new_for_test(10.into());
         assert!(!cm.has_one_pc_locks());
 

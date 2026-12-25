@@ -32,7 +32,9 @@ use kvproto::tikvpb::BatchCommandsRequestRequest;
 use protobuf::Message;
 use service::service_event::ServiceEvent;
 use tikv::{config::TikvConfig, server::local, storage::config::EngineType};
-use tikv_util::{future::poll_future_notify, mpsc as tikv_mpsc};
+use tikv_util::{
+    future::poll_future_notify, mpsc as tikv_mpsc, sys::thread::StdThreadBuildWrapper,
+};
 
 /// Result codes shared with the C header.
 pub const TIKV_EMBED_OK: i32 = 0;
@@ -329,7 +331,7 @@ unsafe fn tikv_embed_start_inner(argv: *const *const c_char, argc: i32) -> i32 {
     let tx = service_event_tx.clone();
     let thread = std::thread::Builder::new()
         .name("tikv-embed-main".to_owned())
-        .spawn(move || {
+        .spawn_wrapper(move || {
             let _exit_guard = ExitGuard;
             server::setup::initial_logger(&config);
             tikv::log_tikv_info(option_env!("TIKV_BUILD_TIME"));
@@ -428,7 +430,8 @@ const ENGINE_CAPABILITIES: u64 = TIKV_EMBED_CAP_FAST_SYNC_READ
     | TIKV_EMBED_CAP_DIRECT_GET
     | TIKV_EMBED_CAP_DIRECT_1PC_PREWRITE
     | TIKV_EMBED_CAP_HEALTH_FEEDBACK
-    | TIKV_EMBED_CAP_COP_MAX_KEYS_READ;
+    | TIKV_EMBED_CAP_COP_MAX_KEYS_READ
+    | TIKV_EMBED_CAP_PREWRITE_PHASE_CODES;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1711,6 +1714,11 @@ fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewr
     match res {
         Some(resp) => match resp.outcome {
             local::FastPrewriteOutcome::Committed { one_pc_commit_ts } => {
+                if one_pc_commit_ts == 0 {
+                    let msg = b"embedded 1pc prewrite returned zero commit_ts";
+                    done(token, TIKV_EMBED_UNDETERMINED, msg.as_ptr(), msg.len());
+                    return;
+                }
                 let mut buf = [0u8; 64];
                 buf[0..8].copy_from_slice(&one_pc_commit_ts.to_le_bytes());
                 buf[8..16].copy_from_slice(&resp.total_rpc_wall_time_ns.to_le_bytes());
@@ -1751,16 +1759,105 @@ fn complete_prewrite_done(done: DoneFn, token: u64, res: Option<local::FastPrewr
     }
 }
 
+struct PrewriteDoneState {
+    completed: AtomicBool,
+    armed: AtomicBool,
+    handle_dropped: AtomicBool,
+    _async_guard: AsyncGuard,
+}
+
+struct PrewriteDoneHandle {
+    state: Arc<PrewriteDoneState>,
+    done: DoneFn,
+    token: u64,
+    finished: bool,
+}
+
+impl PrewriteDoneHandle {
+    #[inline]
+    fn finish(mut self, res: Option<local::FastPrewriteResponse>) {
+        self.finished = true;
+        if !self.state.completed.swap(true, Ordering::AcqRel) {
+            complete_prewrite_done(self.done, self.token, res);
+        }
+    }
+}
+
+impl Drop for PrewriteDoneHandle {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.state.handle_dropped.store(true, Ordering::SeqCst);
+        if self.state.armed.load(Ordering::SeqCst)
+            && !self.state.completed.swap(true, Ordering::AcqRel)
+        {
+            complete_prewrite_done(
+                self.done,
+                self.token,
+                Some(local::FastPrewriteResponse {
+                    outcome: local::FastPrewriteOutcome::WriteError(
+                        "async 1pc prewrite callback handle dropped without completion".to_owned(),
+                    ),
+                    total_rpc_wall_time_ns: 0,
+                    process_wall_time_ns: 0,
+                    wait_wall_time_ns: 0,
+                    get_snapshot_nanos: 0,
+                    total_versions: 0,
+                    processed_versions: 0,
+                    processed_versions_size: 0,
+                }),
+            );
+        }
+    }
+}
+
+#[inline]
+fn classify_prewrite_panic_state(done_state: Option<Arc<PrewriteDoneState>>, entered: bool) -> i32 {
+    match done_state {
+        None => {
+            if entered {
+                TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+            } else {
+                TIKV_EMBED_PRE_SUBMIT_ERROR
+            }
+        }
+        Some(state) => {
+            if Arc::strong_count(&state) > 1 {
+                state.armed.store(true, Ordering::SeqCst);
+                if !state.handle_dropped.load(Ordering::SeqCst)
+                    || state.completed.swap(true, Ordering::AcqRel)
+                {
+                    TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+                } else if entered {
+                    TIKV_EMBED_UNDETERMINED
+                } else {
+                    TIKV_EMBED_PRE_SUBMIT_ERROR
+                }
+            } else if state.completed.swap(true, Ordering::AcqRel) {
+                TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+            } else if entered {
+                TIKV_EMBED_UNDETERMINED
+            } else {
+                TIKV_EMBED_PRE_SUBMIT_ERROR
+            }
+        }
+    }
+}
+
 struct PrewritePanicFallback {
-    completed: Arc<AtomicBool>,
-    on_panic: Option<Box<dyn FnOnce(Option<local::FastPrewriteResponse>) + Send>>,
+    state: Arc<PrewriteDoneState>,
+    done: DoneFn,
+    token: u64,
 }
 
 impl Drop for PrewritePanicFallback {
     fn drop(&mut self) {
-        if !self.completed.swap(true, Ordering::AcqRel) {
-            if let Some(cb) = self.on_panic.take() {
-                cb(Some(local::FastPrewriteResponse {
+        if !self.state.completed.swap(true, Ordering::AcqRel) {
+            complete_prewrite_done(
+                self.done,
+                self.token,
+                Some(local::FastPrewriteResponse {
                     outcome: local::FastPrewriteOutcome::WriteError(
                         "async 1pc prewrite future panicked or dropped".to_owned(),
                     ),
@@ -1771,14 +1868,15 @@ impl Drop for PrewritePanicFallback {
                     total_versions: 0,
                     processed_versions: 0,
                     processed_versions_size: 0,
-                }));
-            }
+                }),
+            );
         }
     }
 }
 
 unsafe fn write_prewrite_response_sync(
     resp: local::FastPrewriteResponse,
+    entered_async_write: bool,
     out_buf: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
@@ -1797,6 +1895,14 @@ unsafe fn write_prewrite_response_sync(
     };
     match resp.outcome {
         local::FastPrewriteOutcome::Committed { one_pc_commit_ts } => {
+            if one_pc_commit_ts == 0 {
+                let msg = b"embedded 1pc prewrite returned zero commit_ts".to_vec();
+                unsafe {
+                    write_value_out(msg, out_buf, out_cap, out_len, heap_out);
+                    *meta_out = meta;
+                }
+                return TIKV_EMBED_UNDETERMINED;
+            }
             meta.commit_ts = one_pc_commit_ts;
             unsafe {
                 *meta_out = meta;
@@ -1865,7 +1971,11 @@ unsafe fn write_prewrite_response_sync(
                 write_value_out(bytes, out_buf, out_cap, out_len, heap_out);
                 *meta_out = meta;
             }
-            TIKV_EMBED_ERROR
+            if entered_async_write {
+                TIKV_EMBED_UNDETERMINED
+            } else {
+                TIKV_EMBED_PRE_SUBMIT_ERROR
+            }
         }
         local::FastPrewriteOutcome::Fallback => TIKV_EMBED_WOULD_BLOCK,
     }
@@ -1947,6 +2057,8 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
     if mutation_count > packed_muts.len() / 16 {
         return TIKV_EMBED_BAD_REQUEST;
     }
+    let entered_async_write = AtomicBool::new(false);
+    let mut done_state: Option<Arc<PrewriteDoneState>> = None;
     match catch_unwind(AssertUnwindSafe(|| {
         let mut mutations: Vec<local::FastPrewriteMutation<'_>> =
             Vec::with_capacity(mutation_count);
@@ -2012,33 +2124,67 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
             expected_prev_commit_ts,
             assertion_level,
             skip_constraint_check: skip_constraint_check != 0,
+            entered_async_write: Some(&entered_async_write),
         };
         IN_FLIGHT_ASYNC.fetch_add(1, Ordering::SeqCst);
-        let guard = AsyncGuard;
-        let completed = Arc::new(AtomicBool::new(false));
-        let completed_cb = completed.clone();
+        let state = Arc::new(PrewriteDoneState {
+            completed: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            handle_dropped: AtomicBool::new(false),
+            _async_guard: AsyncGuard,
+        });
+        done_state = Some(state.clone());
+        let handle = PrewriteDoneHandle {
+            state: state.clone(),
+            done,
+            token,
+            finished: false,
+        };
         let on_done = Box::new(move |res: Option<local::FastPrewriteResponse>| {
-            if !completed_cb.swap(true, Ordering::AcqRel) {
-                complete_prewrite_done(done, token, res);
-            }
+            handle.finish(res);
         });
         match local::try_prewrite_submit_fast(fast_req, on_done) {
             local::FastPrewriteSubmit::Pending(fut) => {
+                done_state = None;
+                state.armed.store(true, Ordering::SeqCst);
+                if state.handle_dropped.load(Ordering::SeqCst)
+                    && !state.completed.swap(true, Ordering::AcqRel)
+                {
+                    complete_prewrite_done(
+                        done,
+                        token,
+                        Some(local::FastPrewriteResponse {
+                            outcome: local::FastPrewriteOutcome::WriteError(
+                                "async 1pc prewrite callback handle dropped without completion"
+                                    .to_owned(),
+                            ),
+                            total_rpc_wall_time_ns: 0,
+                            process_wall_time_ns: 0,
+                            wait_wall_time_ns: 0,
+                            get_snapshot_nanos: 0,
+                            total_versions: 0,
+                            processed_versions: 0,
+                            processed_versions_size: 0,
+                        }),
+                    );
+                }
                 poll_future_notify(async move {
-                    let _guard = guard;
-                    let _fallback = PrewritePanicFallback {
-                        completed,
-                        on_panic: Some(Box::new(move |res| {
-                            complete_prewrite_done(done, token, res);
-                        })),
-                    };
+                    let _fallback = PrewritePanicFallback { state, done, token };
                     let _ = AssertUnwindSafe(fut).catch_unwind().await;
                 });
                 TIKV_EMBED_PENDING
             }
             local::FastPrewriteSubmit::Fallback => TIKV_EMBED_WOULD_BLOCK,
             local::FastPrewriteSubmit::Immediate(Ok(resp)) => unsafe {
-                write_prewrite_response_sync(resp, out_buf, out_cap, out_len, heap_out, meta_out)
+                write_prewrite_response_sync(
+                    resp,
+                    entered_async_write.load(Ordering::Acquire),
+                    out_buf,
+                    out_cap,
+                    out_len,
+                    heap_out,
+                    meta_out,
+                )
             },
             local::FastPrewriteSubmit::Immediate(Err(e)) => {
                 unsafe {
@@ -2050,7 +2196,25 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                         heap_out,
                     );
                 }
-                TIKV_EMBED_ERROR
+                done_state = None;
+                if Arc::strong_count(&state) > 1 {
+                    state.armed.store(true, Ordering::SeqCst);
+                    if !state.handle_dropped.load(Ordering::SeqCst)
+                        || state.completed.swap(true, Ordering::AcqRel)
+                    {
+                        TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+                    } else if entered_async_write.load(Ordering::Acquire) {
+                        TIKV_EMBED_UNDETERMINED
+                    } else {
+                        TIKV_EMBED_PRE_SUBMIT_ERROR
+                    }
+                } else if state.completed.swap(true, Ordering::AcqRel) {
+                    TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+                } else if entered_async_write.load(Ordering::Acquire) {
+                    TIKV_EMBED_UNDETERMINED
+                } else {
+                    TIKV_EMBED_PRE_SUBMIT_ERROR
+                }
             }
         }
     })) {
@@ -2065,7 +2229,8 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                     heap_out,
                 );
             }
-            TIKV_EMBED_ERROR
+            let entered = entered_async_write.load(Ordering::Acquire);
+            classify_prewrite_panic_state(done_state, entered)
         }
     }
 }
@@ -2505,6 +2670,109 @@ mod tests {
             let key = req.mutations[0].key;
             if key == b"block" {
                 return local::FastPrewriteSubmit::Fallback;
+            }
+            if key == b"pre_submit_err" {
+                return local::FastPrewriteSubmit::Immediate(Err(
+                    tikv::server::Error::ClusterIDMisMatch {
+                        request_id: 1,
+                        cluster_id: 2,
+                    },
+                ));
+            }
+            if key == b"imm_err_after_async_write" {
+                if let Some(entered) = req.entered_async_write {
+                    entered.store(true, Ordering::SeqCst);
+                }
+                drop(on_done);
+                return local::FastPrewriteSubmit::Immediate(Err(
+                    tikv::server::Error::ClusterIDMisMatch {
+                        request_id: 1,
+                        cluster_id: 2,
+                    },
+                ));
+            }
+            if key == b"imm_err_after_async_write_bg_drop_cb" {
+                if let Some(entered) = req.entered_async_write {
+                    entered.store(true, Ordering::SeqCst);
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(on_done);
+                });
+                return local::FastPrewriteSubmit::Immediate(Err(
+                    tikv::server::Error::ClusterIDMisMatch {
+                        request_id: 1,
+                        cluster_id: 2,
+                    },
+                ));
+            }
+            if key == b"panic_pre_async_write" {
+                drop(on_done);
+                panic!("simulated panic strictly before engine.async_write");
+            }
+            if key == b"panic_after_async_write_before_pending" {
+                if let Some(entered) = req.entered_async_write {
+                    entered.store(true, Ordering::SeqCst);
+                }
+                drop(on_done);
+                panic!("simulated panic after engine.async_write before Pending");
+            }
+            if key == b"panic_after_async_write_with_late_cb" {
+                if let Some(entered) = req.entered_async_write {
+                    entered.store(true, Ordering::SeqCst);
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    on_done(Some(local::FastPrewriteResponse {
+                        outcome: local::FastPrewriteOutcome::WriteError(
+                            "late callback after outer panic".to_owned(),
+                        ),
+                        total_rpc_wall_time_ns: 0,
+                        process_wall_time_ns: 0,
+                        wait_wall_time_ns: 0,
+                        get_snapshot_nanos: 0,
+                        total_versions: 0,
+                        processed_versions: 0,
+                        processed_versions_size: 0,
+                    }));
+                });
+                panic!("simulated outer panic while background task retains on_done");
+            }
+            if key == b"zero_commit_ts_sync" {
+                return local::FastPrewriteSubmit::Immediate(Ok(local::FastPrewriteResponse {
+                    outcome: local::FastPrewriteOutcome::Committed {
+                        one_pc_commit_ts: 0,
+                    },
+                    total_rpc_wall_time_ns: 0,
+                    process_wall_time_ns: 0,
+                    wait_wall_time_ns: 0,
+                    get_snapshot_nanos: 0,
+                    total_versions: 0,
+                    processed_versions: 0,
+                    processed_versions_size: 0,
+                }));
+            }
+            if key == b"zero_commit_ts_async" {
+                if let Some(entered) = req.entered_async_write {
+                    entered.store(true, Ordering::SeqCst);
+                }
+                return local::FastPrewriteSubmit::Pending(
+                    async move {
+                        on_done(Some(local::FastPrewriteResponse {
+                            outcome: local::FastPrewriteOutcome::Committed {
+                                one_pc_commit_ts: 0,
+                            },
+                            total_rpc_wall_time_ns: 0,
+                            process_wall_time_ns: 0,
+                            wait_wall_time_ns: 0,
+                            get_snapshot_nanos: 0,
+                            total_versions: 0,
+                            processed_versions: 0,
+                            processed_versions_size: 0,
+                        }));
+                    }
+                    .boxed(),
+                );
             }
             if key == b"epoch_fallback" {
                 return local::FastPrewriteSubmit::Pending(
@@ -3748,6 +4016,335 @@ mod tests {
             assert_eq!(code, TIKV_EMBED_WOULD_BLOCK);
             assert!(data.is_empty());
 
+            // P1-I: Verify phase-coded synchronous returns and callback ownership!
+            assert_ne!(
+                engine_info.capabilities & TIKV_EMBED_CAP_PREWRITE_PHASE_CODES,
+                0
+            );
+
+            // 1. Pre-submit rejection -> TIKV_EMBED_PRE_SUBMIT_ERROR, zero callback,
+            //    IN_FLIGHT_ASYNC == 0.
+            let m_pre_err = pack_mut(b"pre_submit_err", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9101,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_pre_err.as_ptr(),
+                        m_pre_err.len(),
+                        1,
+                        b"pre_submit_err".as_ptr(),
+                        14,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PRE_SUBMIT_ERROR
+            );
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            // 2. Panic strictly before `entered_async_write` ->
+            //    TIKV_EMBED_PRE_SUBMIT_ERROR.
+            let m_panic_pre = pack_mut(b"panic_pre_async_write", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9102,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_panic_pre.as_ptr(),
+                        m_panic_pre.len(),
+                        1,
+                        b"panic_pre_async_write".as_ptr(),
+                        21,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PRE_SUBMIT_ERROR
+            );
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            // 3. Panic AFTER `entered_async_write` before `Pending` (on_done dropped during
+            //    unwind)
+            // -> TIKV_EMBED_UNDETERMINED (no callback can ever fire, IN_FLIGHT_ASYNC == 0).
+            let m_panic_entered = pack_mut(b"panic_after_async_write_before_pending", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9103,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_panic_entered.as_ptr(),
+                        m_panic_entered.len(),
+                        1,
+                        b"panic_after_async_write_before_pending".as_ptr(),
+                        38,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_UNDETERMINED
+            );
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            // 4. Outer panic while background task still retains `on_done`:
+            // -> TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING, keeps IN_FLIGHT_ASYNC >= 1
+            // until the late callback fires once and drops to 0!
+            let m_panic_late = pack_mut(b"panic_after_async_write_with_late_cb", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9104,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_panic_late.as_ptr(),
+                        m_panic_late.len(),
+                        1,
+                        b"panic_after_async_write_with_late_cb".as_ptr(),
+                        36,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+            );
+            let (late_code, late_data) = wait_done_token(9104);
+            assert_eq!(late_code, TIKV_EMBED_ERROR);
+            assert!(
+                std::str::from_utf8(&late_data)
+                    .unwrap()
+                    .contains("late callback")
+            );
+            let drain_wait = Instant::now() + Duration::from_secs(1);
+            while IN_FLIGHT_ASYNC.load(Ordering::SeqCst) > 0 && Instant::now() < drain_wait {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            // 5. Zero commit_ts on both sync and async paths -> TIKV_EMBED_UNDETERMINED.
+            let m_zero_sync = pack_mut(b"zero_commit_ts_sync", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9105,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_zero_sync.as_ptr(),
+                        m_zero_sync.len(),
+                        1,
+                        b"zero_commit_ts_sync".as_ptr(),
+                        19,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_UNDETERMINED
+            );
+            let m_zero_async = pack_mut(b"zero_commit_ts_async", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9106,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_zero_async.as_ptr(),
+                        m_zero_async.len(),
+                        1,
+                        b"zero_commit_ts_async".as_ptr(),
+                        20,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_PENDING
+            );
+            let (zero_async_code, _) = wait_done_token(9106);
+            assert_eq!(zero_async_code, TIKV_EMBED_UNDETERMINED);
+
+            // 6. R2-P2-01: Immediate(Err) after entered_async_write == true with dropped
+            //    on_done must return TIKV_EMBED_UNDETERMINED (12), NOT 13, with
+            //    IN_FLIGHT_ASYNC == 0 (while entered_async_write == false returns
+            //    TIKV_EMBED_PRE_SUBMIT_ERROR == 11 in 9101 above).
+            assert_eq!(TIKV_EMBED_PRE_SUBMIT_ERROR, 11);
+            assert_eq!(TIKV_EMBED_UNDETERMINED, 12);
+            assert_eq!(TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING, 13);
+            let m_imm_entered = pack_mut(b"imm_err_after_async_write", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9107,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_imm_entered.as_ptr(),
+                        m_imm_entered.len(),
+                        1,
+                        b"imm_err_after_async_write".as_ptr(),
+                        25,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_UNDETERMINED
+            );
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            // 7. R2-P3-02: Background-dropped PrewriteDoneHandle after returning
+            //    TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING (13) must emit a TIKV_EMBED_ERROR
+            //    callback instead of orphaning Go AbandonedCount.
+            let m_imm_bg_drop = pack_mut(b"imm_err_after_async_write_bg_drop_cb", b"v1");
+            assert_eq!(
+                unsafe {
+                    tikv_embed_prewrite_submit(
+                        9108,
+                        &c_ctx,
+                        src.as_ptr(),
+                        src.len(),
+                        rg.as_ptr(),
+                        rg.len(),
+                        m_imm_bg_drop.as_ptr(),
+                        m_imm_bg_drop.len(),
+                        1,
+                        b"imm_err_after_async_write_bg_drop_cb".as_ptr(),
+                        36,
+                        10,
+                        3000,
+                        1,
+                        11,
+                        20,
+                        0,
+                        0,
+                        0,
+                        bg_buf.as_mut_ptr(),
+                        bg_buf.len(),
+                        &mut out_len,
+                        &mut heap_out,
+                        &mut meta,
+                    )
+                },
+                TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+            );
+            let (bg_drop_code, bg_drop_data) = wait_done_token(9108);
+            assert_eq!(bg_drop_code, TIKV_EMBED_ERROR);
+            assert!(
+                std::str::from_utf8(&bg_drop_data)
+                    .unwrap()
+                    .contains("dropped without completion")
+            );
+            let drain_wait2 = Instant::now() + Duration::from_secs(1);
+            while IN_FLIGHT_ASYNC.load(Ordering::SeqCst) > 0 && Instant::now() < drain_wait2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(IN_FLIGHT_ASYNC.load(Ordering::SeqCst), 0);
+
+            assert!(
+                DONE_CALLS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(t, ..)| !(9101..=9103).contains(t) && *t != 9105 && *t != 9107),
+                "synchronous returns 9101..=9103, 9105, and 9107 must never invoke completion callback"
+            );
+
             // C-02: `tikv_embed_stop` must return `TIKV_EMBED_TIMEOUT` if an
             // in-flight sync FFI guard has not exited within `timeout_ms`.
             let sync_held = SyncActiveGuard::enter();
@@ -3784,5 +4381,17 @@ mod tests {
         assert_eq!(resp.get_get().get_value(), b"v");
         drop(done);
         local::unregister();
+    }
+
+    #[test]
+    fn test_classify_prewrite_panic_state_none_fail_closed() {
+        assert_eq!(
+            classify_prewrite_panic_state(None, false),
+            TIKV_EMBED_PRE_SUBMIT_ERROR
+        );
+        assert_eq!(
+            classify_prewrite_panic_state(None, true),
+            TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
+        );
     }
 }

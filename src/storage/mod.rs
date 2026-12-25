@@ -2359,6 +2359,18 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         + Send
         + 'static,
     ) -> crate::storage::txn::scheduler::SyncPrewriteOnePcStart {
+        self.try_prewrite_one_pc_async_tracked(cmd, expected_prev_commit_ts, None, on_done)
+    }
+
+    pub fn try_prewrite_one_pc_async_tracked(
+        &mut self,
+        cmd: crate::storage::txn::commands::Prewrite,
+        expected_prev_commit_ts: Option<TimeStamp>,
+        entered_async_write: Option<&std::sync::atomic::AtomicBool>,
+        on_done: impl FnOnce(Option<crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome>)
+        + Send
+        + 'static,
+    ) -> crate::storage::txn::scheduler::SyncPrewriteOnePcStart {
         fail_point!("storage_drop_message", |_| {
             crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback
         });
@@ -2378,10 +2390,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 return crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback;
             }
         }
-        self.sched.try_prewrite_one_pc_async(
+        self.sched.try_prewrite_one_pc_async_tracked(
             &mut self.engine,
             cmd,
             expected_prev_commit_ts,
+            entered_async_write,
             on_done,
         )
     }

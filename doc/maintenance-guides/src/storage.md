@@ -179,6 +179,30 @@ High-risk contracts:
   configured value of `15s1us` has an effective enforcement allowance of
   `15000ms`; this is a domain boundary, not online-config truncation.
 
+### Embedded direct 1PC prewrite
+
+`tikv-embed` sends a direct optimistic 1PC prewrite through `LocalKvService`
+in `src/server/service/kv.rs` to `Storage::try_prewrite_one_pc_async_tracked`.
+`TxnScheduler::try_prewrite_one_pc_async_tracked` returns one of:
+
+- `Fallback`: ineligible before proposing. Nothing was written and the
+  callback is not called.
+- `Immediate`: finished before `async_write`, for example on a write
+  conflict. The callback is not called.
+- `Pending`: proposed. The caller drives the future, which calls the callback
+  once and holds latches and write guards until `WriteEvent::Finished`.
+
+The scheduler sets `entered_async_write` right before `engine.async_write`.
+From then on the write may commit, so a failure is undetermined unless Raft
+guarantees the proposal never applies (`SyncPrewriteOnePcOutcome::Fallback`).
+It must never be reported as a pre-submit error or a retryable fallback.
+`cmd/tikv-embed/src/lib.rs` turns the phase into `TIKV_EMBED_PRE_SUBMIT_ERROR`,
+`TIKV_EMBED_UNDETERMINED`, or `TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING` when a
+callback may still arrive. `PrewriteDoneState` makes each token end exactly
+once: a final return code, or `TIKV_EMBED_PENDING` or
+`TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING` followed by one callback. Callbacks
+stop once `tikv_embed_stop` disables them. A zero commit TS is undetermined.
+
 ## Critical Invariants
 
 - Command callbacks must complete exactly once with the correct error/result

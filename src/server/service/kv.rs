@@ -1899,85 +1899,75 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                     .to_owned(),
             )
         });
-        let start =
-            self.storage
-                .try_prewrite_one_pc_async(cmd, expected_prev_commit_ts, move |outcome| {
-                    match outcome {
-                        Some(
-                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Committed {
-                                one_pc_commit_ts,
-                                stats,
-                                snapshot_nanos,
-                                process_nanos,
-                                async_write_nanos,
-                            },
-                        ) => {
-                            if let Some((rm, group_name, cpu_ms, write_bytes, req_src)) =
-                                pending_penalty
-                            {
-                                rm.consume_penalty_raw(&group_name, cpu_ms, write_bytes, &req_src);
-                            }
-                            let elapsed = begin.saturating_elapsed();
-                            let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
-                            LOCAL_MSG_HISTOGRAM_STATIC
-                                .kv_prewrite
-                                .observe(elapsed.as_secs_f64());
-                            let sched_process_nanos =
-                                process_nanos.saturating_add(async_write_nanos);
-                            if sched_process_nanos > 0 {
-                                LOCAL_WRITE_STAGES
-                                    .kv_prewrite
-                                    .scheduler_process
-                                    .observe(nanos_to_secs(sched_process_nanos));
-                            }
-                            on_done(Some(crate::server::local::FastPrewriteResponse {
-                                outcome: crate::server::local::FastPrewriteOutcome::Committed {
-                                    one_pc_commit_ts: one_pc_commit_ts.into_inner(),
-                                },
-                                total_rpc_wall_time_ns,
-                                process_wall_time_ns: process_nanos,
-                                wait_wall_time_ns: async_write_nanos,
-                                get_snapshot_nanos: snapshot_nanos,
-                                total_versions: stats.write.total_op_count() as u64,
-                                processed_versions: stats.write.processed_keys as u64,
-                                processed_versions_size: stats.processed_size as u64,
-                            }));
-                        }
-                        Some(
-                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::WriteError(
-                                msg,
-                            ),
-                        ) => {
-                            let elapsed = begin.saturating_elapsed();
-                            on_done(Some(crate::server::local::FastPrewriteResponse {
-                                outcome: crate::server::local::FastPrewriteOutcome::WriteError(msg),
-                                total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
-                                process_wall_time_ns: 0,
-                                wait_wall_time_ns: 0,
-                                get_snapshot_nanos: 0,
-                                total_versions: 0,
-                                processed_versions: 0,
-                                processed_versions_size: 0,
-                            }));
-                        }
-                        Some(
-                            crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Fallback,
-                        ) => {
-                            let elapsed = begin.saturating_elapsed();
-                            on_done(Some(crate::server::local::FastPrewriteResponse {
-                                outcome: crate::server::local::FastPrewriteOutcome::Fallback,
-                                total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
-                                process_wall_time_ns: 0,
-                                wait_wall_time_ns: 0,
-                                get_snapshot_nanos: 0,
-                                total_versions: 0,
-                                processed_versions: 0,
-                                processed_versions_size: 0,
-                            }));
-                        }
-                        _ => on_done(None),
+        let start = self.storage.try_prewrite_one_pc_async_tracked(
+            cmd,
+            expected_prev_commit_ts,
+            req.entered_async_write,
+            move |outcome| match outcome {
+                Some(crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Committed {
+                    one_pc_commit_ts,
+                    stats,
+                    snapshot_nanos,
+                    process_nanos,
+                    async_write_nanos,
+                }) => {
+                    if let Some((rm, group_name, cpu_ms, write_bytes, req_src)) = pending_penalty {
+                        rm.consume_penalty_raw(&group_name, cpu_ms, write_bytes, &req_src);
                     }
-                });
+                    let elapsed = begin.saturating_elapsed();
+                    let total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
+                    LOCAL_MSG_HISTOGRAM_STATIC
+                        .kv_prewrite
+                        .observe(elapsed.as_secs_f64());
+                    let sched_process_nanos = process_nanos.saturating_add(async_write_nanos);
+                    if sched_process_nanos > 0 {
+                        LOCAL_WRITE_STAGES
+                            .kv_prewrite
+                            .scheduler_process
+                            .observe(nanos_to_secs(sched_process_nanos));
+                    }
+                    on_done(Some(crate::server::local::FastPrewriteResponse {
+                        outcome: crate::server::local::FastPrewriteOutcome::Committed {
+                            one_pc_commit_ts: one_pc_commit_ts.into_inner(),
+                        },
+                        total_rpc_wall_time_ns,
+                        process_wall_time_ns: process_nanos,
+                        wait_wall_time_ns: async_write_nanos,
+                        get_snapshot_nanos: snapshot_nanos,
+                        total_versions: stats.write.total_op_count() as u64,
+                        processed_versions: stats.write.processed_keys as u64,
+                        processed_versions_size: stats.processed_size as u64,
+                    }));
+                }
+                Some(crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::WriteError(msg)) => {
+                    let elapsed = begin.saturating_elapsed();
+                    on_done(Some(crate::server::local::FastPrewriteResponse {
+                        outcome: crate::server::local::FastPrewriteOutcome::WriteError(msg),
+                        total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
+                        process_wall_time_ns: 0,
+                        wait_wall_time_ns: 0,
+                        get_snapshot_nanos: 0,
+                        total_versions: 0,
+                        processed_versions: 0,
+                        processed_versions_size: 0,
+                    }));
+                }
+                Some(crate::storage::txn::scheduler::SyncPrewriteOnePcOutcome::Fallback) => {
+                    let elapsed = begin.saturating_elapsed();
+                    on_done(Some(crate::server::local::FastPrewriteResponse {
+                        outcome: crate::server::local::FastPrewriteOutcome::Fallback,
+                        total_rpc_wall_time_ns: elapsed.as_nanos() as u64,
+                        process_wall_time_ns: 0,
+                        wait_wall_time_ns: 0,
+                        get_snapshot_nanos: 0,
+                        total_versions: 0,
+                        processed_versions: 0,
+                        processed_versions_size: 0,
+                    }));
+                }
+                _ => on_done(None),
+            },
+        );
         match start {
             crate::storage::txn::scheduler::SyncPrewriteOnePcStart::Fallback => {
                 crate::server::local::FastPrewriteSubmit::Fallback
@@ -4195,15 +4185,16 @@ mod tests {
         v2.api_version = ApiVersion::V2 as i32;
         v2.has_keyspace_id = true;
         v2.keyspace_id = 42;
-        let ctx_v2 = build_fast_pb_context(&v2).expect("V2 fast context with keyspace_id must succeed");
+        let ctx_v2 =
+            build_fast_pb_context(&v2).expect("V2 fast context with keyspace_id must succeed");
         assert_eq!(ctx_v2.get_api_version(), ApiVersion::V2);
         assert!(ctx_v2.has_keyspace_id());
         assert_eq!(ctx_v2.get_keyspace_id(), 42);
 
         let mut v2_zero = v2;
         v2_zero.keyspace_id = 0;
-        let ctx_v2_zero =
-            build_fast_pb_context(&v2_zero).expect("V2 fast context with keyspace_id=0 must succeed");
+        let ctx_v2_zero = build_fast_pb_context(&v2_zero)
+            .expect("V2 fast context with keyspace_id=0 must succeed");
         assert!(ctx_v2_zero.has_keyspace_id());
         assert_eq!(ctx_v2_zero.get_keyspace_id(), 0);
 

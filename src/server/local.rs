@@ -268,6 +268,7 @@ pub struct FastPrewriteRequest<'a> {
     pub expected_prev_commit_ts: u64,
     pub assertion_level: i32,
     pub skip_constraint_check: bool,
+    pub entered_async_write: Option<&'a AtomicBool>,
 }
 
 /// Outcome of a zero-protobuf synchronous optimistic 1PC `Prewrite`.
