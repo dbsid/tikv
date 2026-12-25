@@ -12,7 +12,20 @@
 extern "C" {
 #endif
 
-#define TIKV_EMBED_ABI_VERSION 4
+#define TIKV_EMBED_ABI_VERSION 5
+#define TIKV_EMBED_API_VERSION 1
+
+#define TIKV_EMBED_ENGINE_UNKNOWN 0
+#define TIKV_EMBED_ENGINE_CLASSIC_TIKV 1
+#define TIKV_EMBED_ENGINE_CSE 2
+
+#define TIKV_EMBED_CAP_FAST_SYNC_READ (1ULL << 0)
+#define TIKV_EMBED_CAP_FAST_COP_SYNC (1ULL << 1)
+#define TIKV_EMBED_CAP_DIRECT_GET (1ULL << 2)
+#define TIKV_EMBED_CAP_DIRECT_1PC_PREWRITE (1ULL << 3)
+#define TIKV_EMBED_CAP_HEALTH_FEEDBACK (1ULL << 4)
+#define TIKV_EMBED_CAP_COP_MAX_KEYS_READ (1ULL << 5)
+#define TIKV_EMBED_CAP_PREWRITE_PHASE_CODES (1ULL << 6)
 
 // Returns the compiled C ABI version (TIKV_EMBED_ABI_VERSION). Callers must
 // assert this matches their expected version before registering callbacks or
@@ -30,11 +43,35 @@ uint32_t tikv_embed_abi_version(void);
 #define TIKV_EMBED_WOULD_BLOCK 8
 #define TIKV_EMBED_WRITE_CONFLICT 9
 #define TIKV_EMBED_PREWRITE_OK 10
+#define TIKV_EMBED_PRE_SUBMIT_ERROR 11
+#define TIKV_EMBED_UNDETERMINED 12
+#define TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING 13
 
 #define TIKV_EMBED_PESS_RES_EMPTY 0
 #define TIKV_EMBED_PESS_RES_VALUE 1
 #define TIKV_EMBED_PESS_RES_EXISTENCE 2
 #define TIKV_EMBED_PESS_RES_LOCKED_WITH_CONFLICT 3
+
+// Static identity, ABI layout sizes, and capability bitmask of the linked
+// engine static library. String pointers have static storage duration and are
+// NUL-terminated; callers must NOT pass them to tikv_embed_free.
+typedef struct {
+  uint32_t abi_version;
+  uint32_t api_version;
+  uint32_t engine_kind;
+  uint32_t info_size;
+  uint32_t ctx_size;
+  uint32_t sync_meta_size;
+  uint64_t capabilities;
+  const char *engine_name;
+  const char *engine_git_hash;
+} tikv_embed_engine_info_t;
+
+// Populates *out with static compile-time identity, ABI layout sizes, and
+// supported capability flags of the linked engine library. Safe to call before
+// tikv_embed_start. Returns TIKV_EMBED_OK, or TIKV_EMBED_BAD_REQUEST if out is
+// NULL.
+int32_t tikv_embed_engine_info(tikv_embed_engine_info_t *out);
 
 // Starts the embedded TiKV store on a background thread. argv uses tikv-server
 // flags without the program name, e.g. {"--config=tikv.toml", "--addr=...", ...}.
@@ -211,10 +248,13 @@ int32_t tikv_embed_cop_sync(
 // snapshot, MVCC processing, and Raft proposal submission on the calling
 // thread, then returns TIKV_EMBED_PENDING and delivers Raft commit/apply
 // completion asynchronously via tikv_embed_set_done_v2 (with
-// TIKV_EMBED_PREWRITE_OK or TIKV_EMBED_WOULD_BLOCK). Immediate pre-proposal
-// outcomes (TIKV_EMBED_WRITE_CONFLICT, TIKV_EMBED_WOULD_BLOCK,
-// TIKV_EMBED_UNAVAILABLE, TIKV_EMBED_BAD_REQUEST, TIKV_EMBED_ERROR, or
-// TIKV_EMBED_OK) do NOT invoke the callback.
+// TIKV_EMBED_PREWRITE_OK, TIKV_EMBED_WOULD_BLOCK, TIKV_EMBED_UNDETERMINED, or
+// TIKV_EMBED_ERROR). Immediate outcomes (TIKV_EMBED_WRITE_CONFLICT,
+// TIKV_EMBED_WOULD_BLOCK, TIKV_EMBED_UNAVAILABLE, TIKV_EMBED_BAD_REQUEST,
+// TIKV_EMBED_PRE_SUBMIT_ERROR, TIKV_EMBED_UNDETERMINED, TIKV_EMBED_ERROR, or
+// TIKV_EMBED_OK) do NOT invoke the callback;
+// TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING indicates the commit outcome is
+// undetermined and an async callback for token may still arrive later.
 int32_t tikv_embed_prewrite_submit(
     uint64_t token, const tikv_embed_ctx_t *ctx,
     const uint8_t *request_source, size_t request_source_len,
