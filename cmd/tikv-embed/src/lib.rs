@@ -32,7 +32,9 @@ use kvproto::tikvpb::BatchCommandsRequestRequest;
 use protobuf::Message;
 use service::service_event::ServiceEvent;
 use tikv::{config::TikvConfig, server::local, storage::config::EngineType};
-use tikv_util::{future::poll_future_notify, mpsc as tikv_mpsc};
+use tikv_util::{
+    future::poll_future_notify, mpsc as tikv_mpsc, sys::thread::StdThreadBuildWrapper,
+};
 
 /// Result codes shared with the C header.
 pub const TIKV_EMBED_OK: i32 = 0;
@@ -329,7 +331,7 @@ unsafe fn tikv_embed_start_inner(argv: *const *const c_char, argc: i32) -> i32 {
     let tx = service_event_tx.clone();
     let thread = std::thread::Builder::new()
         .name("tikv-embed-main".to_owned())
-        .spawn(move || {
+        .spawn_wrapper(move || {
             let _exit_guard = ExitGuard;
             server::setup::initial_logger(&config);
             tikv::log_tikv_info(option_env!("TIKV_BUILD_TIME"));
@@ -1823,9 +1825,9 @@ fn classify_prewrite_panic_state(done_state: Option<Arc<PrewriteDoneState>>, ent
         Some(state) => {
             if Arc::strong_count(&state) > 1 {
                 state.armed.store(true, Ordering::SeqCst);
-                if !state.handle_dropped.load(Ordering::SeqCst) {
-                    TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
-                } else if state.completed.swap(true, Ordering::AcqRel) {
+                if !state.handle_dropped.load(Ordering::SeqCst)
+                    || state.completed.swap(true, Ordering::AcqRel)
+                {
                     TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
                 } else if entered {
                     TIKV_EMBED_UNDETERMINED
@@ -2197,9 +2199,9 @@ pub unsafe extern "C" fn tikv_embed_prewrite_submit(
                 done_state = None;
                 if Arc::strong_count(&state) > 1 {
                     state.armed.store(true, Ordering::SeqCst);
-                    if !state.handle_dropped.load(Ordering::SeqCst) {
-                        TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
-                    } else if state.completed.swap(true, Ordering::AcqRel) {
+                    if !state.handle_dropped.load(Ordering::SeqCst)
+                        || state.completed.swap(true, Ordering::AcqRel)
+                    {
                         TIKV_EMBED_UNDETERMINED_CALLBACK_PENDING
                     } else if entered_async_write.load(Ordering::Acquire) {
                         TIKV_EMBED_UNDETERMINED
