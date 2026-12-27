@@ -71,6 +71,30 @@ const SYSTEM_HEALTHY_THRESHOLD: f64 = 0.50;
 const CPU_QUOTA_ADJUSTMENT_PACE: f64 = 200.0; // 0.2 vcpu
 const DEFAULT_QUOTA_LIMITER_TUNE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// SQL may issue a conditional 1PC as soon as LocalKV is advertised. Give
+/// the real PD store heartbeat a chance to publish the cluster version first.
+/// Older clusters retain their actual capabilities. Unavailable PD never
+/// blocks shutdown or prevents the conservative RPC fallback indefinitely.
+pub(crate) fn publish_local_readiness(pd: &RpcClient) {
+    use tikv::server::local;
+
+    if !local::is_embedded() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while !pd.feature_gate().can_enable(pd_client::Feature::require(0, 0, 1)) {
+        if local::is_stop_requested() {
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(12) {
+            warn!("no PD cluster version yet, conditional local writes remain disabled");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    local::set_ready(true);
+}
+
 /// This is the common part of TiKV-like servers. It is a collection of all
 /// capabilities a TikvServer should have or may take advantage of. By holding
 /// it in its own TikvServer implementation, one can easily access the common

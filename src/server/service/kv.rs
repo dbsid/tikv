@@ -1605,6 +1605,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd else {
             unreachable!()
         };
+        let _cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let (v, stats, snapshot_nanos, process_nanos) =
             self.storage.try_acquire_pessimistic_lock_sync(cmd, true)?;
         let Ok(mut res) = v else {
@@ -1701,6 +1702,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         let crate::storage::txn::commands::Command::AcquirePessimisticLock(cmd) = typed.cmd else {
             unreachable!()
         };
+        let _cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let (v, stats, snapshot_nanos, process_nanos) =
             self.storage.try_acquire_pessimistic_lock_sync(cmd, true)?;
         let Ok(res) = v else {
@@ -1902,6 +1904,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
                     .to_owned(),
             )
         });
+        // Only the synchronous MVCC phase runs on the caller's stack.
+        // A cache miss before proposal falls back via the scheduler.
+        let _cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let start =
             self.storage
                 .try_prewrite_one_pc_async(cmd, expected_prev_commit_ts, move |outcome| {

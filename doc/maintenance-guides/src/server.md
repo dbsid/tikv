@@ -200,6 +200,11 @@ service latency, then inspect the read and write stages for the selected stores.
 
 ## Critical Invariants
 
+- Embedded readiness waits for the PD store heartbeat with a bounded deadline.
+  Conditional 1PC still checks the real cluster feature gate on every call.
+  Local pessimistic locks and 1PC must use cache-only MVCC reads before
+  proposal. A post-proposal failure must never trigger fallback.
+
 - Request methods must preserve exact callback and error mapping semantics.
 - Store id / cluster id / region error checks must stay strict at service edges.
 - Raft message rejection logic must stay compatible with memory-pressure policy.

@@ -199,7 +199,7 @@ fn run_impl<CER, F>(
     tikv.run_server(server_config);
     tikv.core.init_quota_tuning_task(tikv.quota_limiter.clone());
 
-    tikv::server::local::set_ready(true);
+    crate::common::publish_local_readiness(&tikv.pd_client);
 
     // Build a background worker for handling signals. An embedding process
     // owns signal handling and stops TiKV through the service event channel.
