@@ -661,12 +661,12 @@ fn get_registered() -> Option<Arc<Registered>> {
     }) {
         return Some(reg);
     }
-    let reg = SERVICE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()?
-        .clone();
-    let cur_gen = GENERATION.load(Ordering::Acquire);
+    // Pair the weak reference with the generation observed under the same
+    // read lock. Otherwise replacement can label a stale service as current.
+    let (reg, cur_gen) = {
+        let service = SERVICE.read().unwrap_or_else(|e| e.into_inner());
+        (service.as_ref()?.clone(), GENERATION.load(Ordering::Acquire))
+    };
     let _ = TLS_REG.try_with(|cell| {
         *cell.borrow_mut() = (cur_gen, Arc::downgrade(&reg));
     });
