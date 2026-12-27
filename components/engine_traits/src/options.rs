@@ -3,9 +3,44 @@ use std::ops::Bound;
 
 use tikv_util::keybuilder::KeyBuilder;
 
+std::thread_local! {
+    static THREAD_BLOCK_CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns whether the current thread is executing a non-blocking block-cache-only
+/// synchronous probe (e.g. `tidb-one` local fast-path read on a `tidb-goruntime`
+/// Tokio worker thread).
+#[inline]
+pub fn is_thread_block_cache_only() -> bool {
+    THREAD_BLOCK_CACHE_ONLY.with(|flag| flag.get())
+}
+
+/// RAII scope guard that forces RocksDB / CSE reads on the current thread to use
+/// `kBlockCacheTier` (fail fast with Incomplete on block-cache miss rather than
+/// blocking the caller thread on disk/DFS I/O).
+pub struct BlockCacheOnlyGuard {
+    prev: bool,
+}
+
+impl BlockCacheOnlyGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        let prev = THREAD_BLOCK_CACHE_ONLY.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for BlockCacheOnlyGuard {
+    #[inline]
+    fn drop(&mut self) {
+        THREAD_BLOCK_CACHE_ONLY.with(|flag| flag.set(self.prev));
+    }
+}
+
 #[derive(Clone)]
 pub struct ReadOptions {
     fill_cache: bool,
+    block_cache_only: bool,
 }
 
 impl ReadOptions {
@@ -22,11 +57,24 @@ impl ReadOptions {
     pub fn set_fill_cache(&mut self, v: bool) {
         self.fill_cache = v;
     }
+
+    #[inline]
+    pub fn block_cache_only(&self) -> bool {
+        self.block_cache_only
+    }
+
+    #[inline]
+    pub fn set_block_cache_only(&mut self, v: bool) {
+        self.block_cache_only = v;
+    }
 }
 
 impl Default for ReadOptions {
     fn default() -> ReadOptions {
-        ReadOptions { fill_cache: true }
+        ReadOptions {
+            fill_cache: true,
+            block_cache_only: false,
+        }
     }
 }
 
@@ -95,6 +143,7 @@ pub struct IterOptions {
     // never fail a request as incomplete, even on skipping too many keys.
     // It's used to avoid encountering too many tombstones when seeking.
     max_skippable_internal_keys: u64,
+    block_cache_only: bool,
 }
 
 impl IterOptions {
@@ -113,7 +162,18 @@ impl IterOptions {
             key_only: false,
             seek_mode: SeekMode::TotalOrder,
             max_skippable_internal_keys: 0,
+            block_cache_only: false,
         }
+    }
+
+    #[inline]
+    pub fn block_cache_only(&self) -> bool {
+        self.block_cache_only
+    }
+
+    #[inline]
+    pub fn set_block_cache_only(&mut self, v: bool) {
+        self.block_cache_only = v;
     }
 
     #[inline]
@@ -261,6 +321,7 @@ impl Default for IterOptions {
             key_only: false,
             seek_mode: SeekMode::TotalOrder,
             max_skippable_internal_keys: 0,
+            block_cache_only: false,
         }
     }
 }

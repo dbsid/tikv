@@ -152,11 +152,25 @@ pub fn get_global_memory_usage() -> u64 {
 }
 
 /// Record the current global memory usage of the process.
+static USE_ALLOCATOR_RESIDENT_MEMORY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_use_allocator_resident_memory(enable: bool) {
+    USE_ALLOCATOR_RESIDENT_MEMORY.store(enable, Ordering::Release);
+}
+
 #[cfg(target_os = "linux")]
 pub fn record_global_memory_usage() {
     let s = procinfo::pid::statm_self().unwrap();
-    let usage = s.resident * page_size::get();
-    GLOBAL_MEMORY_USAGE.store(usage as u64, Ordering::Release);
+    let statm_usage = (s.resident as u64).saturating_mul(page_size::get() as u64);
+    let usage = if USE_ALLOCATOR_RESIDENT_MEMORY.load(Ordering::Acquire) {
+        tikv_alloc::fetch_resident_bytes()
+            .filter(|&b| b > 0)
+            .map_or(statm_usage, |b| (b as u64).min(statm_usage))
+    } else {
+        statm_usage
+    };
+    GLOBAL_MEMORY_USAGE.store(usage, Ordering::Release);
 }
 
 #[cfg(not(target_os = "linux"))]

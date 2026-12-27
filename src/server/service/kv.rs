@@ -1443,6 +1443,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let _block_cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let begin = Instant::now();
         let v = self.storage.try_get_sync(
             pb_ctx,
@@ -1508,6 +1509,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let _block_cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let begin = Instant::now();
         let keys: Vec<Key> = req.keys.iter().map(|k| Key::from_raw(k)).collect();
         let v = self.storage.try_batch_get_sync(
@@ -1765,6 +1767,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
             }));
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
+        let _block_cache_only = engine_traits::BlockCacheOnlyGuard::enter();
         let begin = Instant::now();
         let mut resp = self.copr.try_handle_unary_request_sync_fast(
             self.storage.get_engine_mut(),
