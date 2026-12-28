@@ -299,6 +299,9 @@ Start triage with:
 - There is heavy inline unit-test coverage across MVCC, txn commands, latches,
   lock waiting, raw MVCC, and scheduler helpers.
 - Integration tests often belong in `components/test_storage`.
+- Embedded synchronous Get and BatchGet bypass the read pool. After deciding
+  against fallback, they report each encoded key, its flow, and bucket data
+  to the server's shared `LocalReadStats`, including keys that were absent.
 - Hot-path metrics exist throughout scheduler, MVCC, read pools, and flow
   control.
 

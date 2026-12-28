@@ -242,6 +242,9 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 
 ## Observability And Operational Signals
 
+- Successful synchronous local DAG reads bypass `Tracker`. The endpoint
+  records the encoded range, direction, and read flow in `LocalReadStats`
+  only after checking the response for fallback.
 - wait-time and snapshot-time metrics
 - request-type metrics and execution summaries
 - slow-log behavior driven by endpoint thresholds

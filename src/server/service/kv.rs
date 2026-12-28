@@ -1766,11 +1766,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
         let begin = Instant::now();
-        let mut resp = self.copr.try_handle_unary_request_sync_fast(
-            self.storage.get_engine_mut(),
-            pb_ctx,
-            &req,
-        )?;
+        let (engine, reads) = self.storage.local_read_context();
+        let mut resp = self
+            .copr
+            .try_handle_unary_request_sync_fast(engine, pb_ctx, &req, reads)?;
         consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         resp.total_rpc_wall_time_ns = elapsed.as_nanos() as u64;
@@ -4195,15 +4194,16 @@ mod tests {
         v2.api_version = ApiVersion::V2 as i32;
         v2.has_keyspace_id = true;
         v2.keyspace_id = 42;
-        let ctx_v2 = build_fast_pb_context(&v2).expect("V2 fast context with keyspace_id must succeed");
+        let ctx_v2 =
+            build_fast_pb_context(&v2).expect("V2 fast context with keyspace_id must succeed");
         assert_eq!(ctx_v2.get_api_version(), ApiVersion::V2);
         assert!(ctx_v2.has_keyspace_id());
         assert_eq!(ctx_v2.get_keyspace_id(), 42);
 
         let mut v2_zero = v2;
         v2_zero.keyspace_id = 0;
-        let ctx_v2_zero =
-            build_fast_pb_context(&v2_zero).expect("V2 fast context with keyspace_id=0 must succeed");
+        let ctx_v2_zero = build_fast_pb_context(&v2_zero)
+            .expect("V2 fast context with keyspace_id=0 must succeed");
         assert!(ctx_v2_zero.has_keyspace_id());
         assert_eq!(ctx_v2_zero.get_keyspace_id(), 0);
 
