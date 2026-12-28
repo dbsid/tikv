@@ -23,14 +23,19 @@ use std::{
 
 use futures::future::BoxFuture;
 use kvproto::{
-    kvrpcpb::HealthFeedback,
+    kvrpcpb::{Context, HealthFeedback},
+    pdpb::QueryKind,
     tikvpb::{BatchCommandsRequestRequest, BatchCommandsResponseResponse},
 };
+use pd_client::{BucketMeta, RegionWriteCfCopDetail};
+use raftstore::store::{ReadStats, util::build_key_range};
 
 use super::Error;
+use crate::storage::Statistics;
 
 /// Flat request context for zero-protobuf synchronous local calls.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct FastContext<'a> {
     pub region_id: u64,
     pub epoch_conf_ver: u64,
@@ -210,6 +215,7 @@ pub struct FastCopRange<'a> {
 /// Flat unary DAG `Coprocessor` request for zero-protobuf synchronous
 /// execution.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct FastCopRequest<'a> {
     pub ctx: FastContext<'a>,
     pub tp: i64,
@@ -494,6 +500,56 @@ static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static THREAD_SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (POOL_SHARDS - 1);
+}
+
+/// Collects Region load on host threads that have no read-pool ticker.
+/// Shared shards let the background worker drain samples from every caller
+/// while limiting batches sent to the split controller's bounded channel.
+#[derive(Default)]
+pub struct LocalReadStats {
+    shards: [parking_lot::Mutex<ReadStats>; 16],
+}
+
+impl LocalReadStats {
+    pub(crate) fn record(
+        &self,
+        ctx: &Context,
+        kind: QueryKind,
+        (start, end): (&[u8], &[u8]),
+        reverse: bool,
+        stats: &Statistics,
+        buckets: Option<&Arc<BucketMeta>>,
+    ) {
+        let region_id = ctx.get_region_id();
+        let range = build_key_range(start, end, reverse);
+        let shard = THREAD_SHARD.try_with(|s| *s).unwrap_or(0) % self.shards.len();
+        let mut reads = self.shards[shard].lock();
+        reads.add_query_num(region_id, ctx.get_peer(), range, kind);
+        reads.add_flow(
+            region_id,
+            buckets,
+            Some(start),
+            Some(end),
+            &stats.write.flow_stats,
+            &stats.data.flow_stats,
+            &RegionWriteCfCopDetail::new(
+                stats.write.next,
+                stats.write.prev,
+                stats.write.processed_keys,
+            ),
+        );
+    }
+
+    pub(crate) fn drain(&self, mut report: impl FnMut(ReadStats)) {
+        for shard in &self.shards {
+            let mut stats = shard.lock();
+            if !stats.is_empty() {
+                let pending = std::mem::take(&mut *stats);
+                drop(stats);
+                report(pending);
+            }
+        }
+    }
 }
 
 /// Marks the process as an embedded deployment. Must be called before the

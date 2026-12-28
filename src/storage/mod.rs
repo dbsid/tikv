@@ -134,7 +134,7 @@ pub use self::{
 };
 use crate::{
     read_pool::{ReadPool, ReadPoolError, ReadPoolHandle},
-    server::{lock_manager::waiter_manager, metrics::ResourcePriority},
+    server::{local::LocalReadStats, lock_manager::waiter_manager, metrics::ResourcePriority},
     storage::{
         config::Config,
         kv::{Modify, WriteData, with_tls_engine},
@@ -208,6 +208,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
 
     /// The thread pool used to run most read operations.
     read_pool: ReadPoolHandle,
+    local_read_stats: Option<Arc<LocalReadStats>>,
 
     concurrency_manager: ConcurrencyManager,
 
@@ -244,6 +245,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             engine: self.engine.clone(),
             sched: self.sched.clone(),
             read_pool: self.read_pool.clone(),
+            local_read_stats: self.local_read_stats.clone(),
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
             concurrency_manager: self.concurrency_manager.clone(),
@@ -318,6 +320,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             engine,
             sched,
             read_pool,
+            local_read_stats: None,
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
@@ -338,6 +341,24 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     /// Borrow the underlying thread-local `Engine` mutably without cloning.
     pub fn get_engine_mut(&mut self) -> &mut E {
         &mut self.engine
+    }
+
+    /// Start reporting synchronous reads before cloning this storage into
+    /// services.
+    pub fn start_local_read_stats<R: FlowStatsReporter>(
+        &mut self,
+        worker: &tikv_util::worker::Worker,
+        reporter: R,
+    ) {
+        let stats = Arc::new(LocalReadStats::default());
+        self.local_read_stats = Some(stats.clone());
+        worker.spawn_interval_task(Duration::from_secs(1), move || {
+            stats.drain(|pending| reporter.report_read_stats(pending));
+        });
+    }
+
+    pub(crate) fn local_read_context(&mut self) -> (&mut E, Option<&LocalReadStats>) {
+        (&mut self.engine, self.local_read_stats.as_deref())
     }
 
     pub fn get_scheduler(&self) -> TxnScheduler<E, L> {
@@ -905,6 +926,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
 
         let stage_snap_recv_ts = Instant::now();
+        let buckets = snapshot.ext().get_buckets();
         let mut statistics = Statistics::default();
         let snap_store = SnapshotStore::new(
             snapshot,
@@ -926,6 +948,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .get(priority_tag)
             .inc();
         if result.is_ok() {
+            if let Some(reads) = &self.local_read_stats {
+                let key = key.as_encoded();
+                reads.record(
+                    &ctx,
+                    QueryKind::Get,
+                    (key, key),
+                    false,
+                    &statistics,
+                    buckets.as_ref(),
+                );
+            }
             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
         }
         if let Err(
@@ -1746,6 +1779,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
 
         let stage_snap_recv_ts = Instant::now();
+        let buckets = snapshot.ext().get_buckets();
         let mut statistics = Vec::with_capacity(keys.len());
         let snap_store = SnapshotStore::new(
             snapshot,
@@ -1759,31 +1793,42 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let mut stats = Statistics::default();
         let result = snap_store
             .batch_get(&keys, load_commit_ts, &mut statistics)
-            .map_err(Error::from)
-            .map(|v| {
-                let kv_pairs: Vec<_> = v
-                    .into_iter()
-                    .zip(keys)
-                    .enumerate()
-                    .filter(|&(i, (ref v, ref _k))| {
-                        stats.add(&statistics[i]);
-                        !(v.is_ok() && v.as_ref().unwrap().is_none())
-                    })
-                    .map(|(_, (v, k))| match v {
-                        Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
-                        Err(e) => Err(Error::from(e)),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                kv_pairs
-            });
+            .map_err(Error::from);
+        // The caller retries the entire batch if any key requires fallback.
+        // Decide before accounting for any of the keys, including misses.
         if fallback_on_err {
             match &result {
                 Err(_) => return None,
-                Ok(pairs) if pairs.iter().any(Result::is_err) => return None,
+                Ok(pairs) if pairs.iter().any(|pair| pair.is_err()) => return None,
                 Ok(_) => {}
             }
         }
+        let result = result.map(|values| {
+            values
+                .into_iter()
+                .zip(keys)
+                .zip(&statistics)
+                .filter_map(|((value, key), key_stats)| {
+                    stats.add(key_stats);
+                    let value = match value {
+                        Ok(value) => value,
+                        Err(err) => return Some(Err(Error::from(err))),
+                    };
+                    if let Some(reads) = &self.local_read_stats {
+                        let encoded = key.as_encoded();
+                        reads.record(
+                            &ctx,
+                            QueryKind::Get,
+                            (encoded, encoded),
+                            false,
+                            key_stats,
+                            buckets.as_ref(),
+                        );
+                    }
+                    value.map(|entry| Ok((key.into_raw().unwrap(), entry)))
+                })
+                .collect::<Vec<_>>()
+        });
         KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
         SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
             .get(priority_tag)
@@ -4128,6 +4173,19 @@ impl<E: Engine> Engine for TxnTestEngine<E> {
         }
     }
 
+    #[cfg(test)]
+    fn try_snapshot_sync(&mut self, ctx: &SnapContext<'_>) -> Option<tikv_kv::Result<Self::Snap>> {
+        Some(self.snapshot(ctx.clone()))
+    }
+
+    #[cfg(test)]
+    fn try_in_memory_snapshot_sync(
+        &mut self,
+        ctx: &SnapContext<'_>,
+    ) -> Option<tikv_kv::Result<Self::IMSnap>> {
+        self.try_snapshot_sync(ctx)
+    }
+
     type IMSnap = Self::Snap;
     // TODO: revert this once https://github.com/rust-lang/rust/issues/140222 is fixed.
     // type IMSnapshotRes = Self::SnapshotRes;
@@ -5907,6 +5965,180 @@ mod tests {
             ))
             .unwrap(),
         );
+    }
+
+    #[test]
+    fn test_sync_local_read_stats_flush_from_worker() {
+        #[derive(Clone)]
+        struct Reporter(Sender<ReadStats>);
+
+        impl FlowStatsReporter for Reporter {
+            fn report_read_stats(&self, reads: ReadStats) {
+                self.0.send(reads).unwrap();
+            }
+            fn report_write_stats(&self, _: WriteStats) {
+                unreachable!()
+            }
+        }
+
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build_for_txn(Arc::new(TxnExt::default()))
+            .unwrap();
+        let worker = tikv_util::worker::Worker::new("test-local-read-stats");
+        let (tx, rx) = channel();
+        storage.start_local_read_stats(&worker, Reporter(tx));
+        // The local service gets a clone of the storage registered at startup.
+        let mut caller = storage.clone();
+        let mut ctx = Context::default();
+        ctx.set_region_id(42);
+        let key = Key::from_raw(b"missing");
+        let (value, _) = caller
+            .try_get_sync(ctx, key.clone(), 4.into(), false, true)
+            .unwrap()
+            .unwrap();
+        assert!(value.is_none());
+        let batch = rx.recv_timeout(Duration::from_secs(5));
+        worker.stop();
+        let batch = batch.expect("local read did not reach the PD reporter");
+        let region = &batch.region_infos[&42];
+        assert_eq!(region.query_stats.0.get_get(), 1);
+        assert_eq!(region.key_ranges[0].get_start_key(), key.as_encoded());
+        assert_eq!(region.key_ranges[0].get_end_key(), key.as_encoded());
+    }
+
+    #[test]
+    fn test_sync_local_read_stats() {
+        use protobuf::Message;
+        use tidb_query_datatype::{FieldTypeTp, codec::table};
+
+        use crate::{
+            coprocessor::{Endpoint, REQ_TYPE_DAG},
+            server::local::{FastCopRange, FastCopRequest, LocalReadStats},
+            storage::txn::tests::{must_commit, must_prewrite_put},
+        };
+
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build_for_txn(Arc::new(TxnExt::default()))
+            .unwrap();
+        let stats = Arc::new(LocalReadStats::default());
+        storage.local_read_stats = Some(stats.clone());
+        let mut ctx = Context::default();
+        ctx.set_region_id(42);
+        ctx.mut_peer().set_id(7);
+        let key = Key::from_raw(b"k");
+        must_prewrite_put(&mut storage.engine, b"k", b"value", b"k", 1);
+        must_commit(&mut storage.engine, b"k", 1, 2);
+        must_prewrite_put(&mut storage.engine, b"locked", b"value", b"locked", 3);
+
+        // These fall back after a successful snapshot. Neither operation
+        // (including the successful key in the batch) should be counted.
+        let locked = Key::from_raw(b"locked");
+        assert!(
+            storage
+                .try_get_sync(ctx.clone(), locked.clone(), 4.into(), false, true)
+                .is_none()
+        );
+        assert!(
+            storage
+                .try_batch_get_sync(
+                    ctx.clone(),
+                    vec![key.clone(), locked],
+                    4.into(),
+                    false,
+                    true
+                )
+                .is_none()
+        );
+        stats.drain(|_| panic!("fallback recorded"));
+
+        let (value, get) = storage
+            .try_get_sync(ctx.clone(), key.clone(), 4.into(), false, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.unwrap().value, b"value");
+        let (_, batch) = storage
+            .try_batch_get_sync(
+                ctx.clone(),
+                vec![key.clone(), Key::from_raw(b"missing")],
+                4.into(),
+                false,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+
+        let copr = Endpoint::new(
+            &crate::server::Config::default(),
+            storage.read_pool.clone(),
+            storage.get_concurrency_manager(),
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+        );
+        let mut column = tipb::ColumnInfo::default();
+        column.set_column_id(1);
+        column.set_tp(FieldTypeTp::LongLong as i32);
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeIndexScan);
+        executor.mut_idx_scan().set_table_id(1);
+        executor.mut_idx_scan().set_index_id(1);
+        executor.mut_idx_scan().set_desc(true);
+        executor.mut_idx_scan().mut_columns().push(column);
+        let mut dag = tipb::DagRequest::default();
+        dag.mut_executors().push(executor);
+        dag.mut_output_offsets().push(0);
+        let start = table::encode_index_seek_key(1, 1, &[1]);
+        let end = table::encode_index_seek_key(1, 1, &[9]);
+        let req = FastCopRequest {
+            tp: REQ_TYPE_DAG,
+            data: &dag.write_to_bytes().unwrap(),
+            ranges: &[FastCopRange {
+                start: &start,
+                end: &end,
+            }],
+            start_ts: 4,
+            ..Default::default()
+        };
+        let (engine, reads) = storage.local_read_context();
+        let invalid = FastCopRequest { tp: -1, ..req };
+        assert!(
+            copr.try_handle_unary_request_sync_fast(engine, ctx.clone(), &invalid, reads)
+                .is_none()
+        );
+        assert!(
+            copr.try_handle_unary_request_sync_fast(engine, ctx, &req, reads)
+                .is_some()
+        );
+
+        // The background flush runs on a different thread from the caller.
+        let reports = thread::spawn(move || {
+            let mut reports = Vec::new();
+            stats.drain(|report| reports.push(report));
+            stats.drain(|_| panic!("duplicate flush"));
+            reports
+        })
+        .join()
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        let region = &reports[0].region_infos[&42];
+        assert_eq!(region.peer.get_id(), 7);
+        assert_eq!(region.query_stats.0.get_get(), 3);
+        assert_eq!(region.query_stats.0.get_coprocessor(), 1);
+        assert_eq!(region.key_ranges[0].get_start_key(), key.as_encoded());
+        assert_eq!(
+            region.key_ranges[3].get_start_key(),
+            Key::from_raw(&end).as_encoded()
+        );
+        assert_eq!(
+            region.key_ranges[3].get_end_key(),
+            Key::from_raw(&start).as_encoded()
+        );
+        let bytes = [get, batch]
+            .iter()
+            .map(|s| s.stats.write.flow_stats.read_bytes + s.stats.data.flow_stats.read_bytes)
+            .sum::<usize>();
+        assert!(bytes > 0);
+        assert!(region.flow.read_bytes >= bytes);
     }
 
     #[test]

@@ -1037,14 +1037,15 @@ impl<E: Engine> Endpoint<E> {
     /// Executes a single-region unary DAG Coprocessor request (including paged
     /// requests) synchronously on the calling thread using leader-lease local
     /// read, without outer protobuf decoding/encoding. Returns `None` on any
-    /// fallback condition (non-DAG, busy/throttled, lease miss, region/lock/other
-    /// error, or heavy scan) so the caller falls back to the asynchronous
-    /// protobuf path.
+    /// fallback condition (non-DAG, busy/throttled, lease miss,
+    /// region/lock/other error, or heavy scan) so the caller falls back to
+    /// the asynchronous protobuf path.
     pub fn try_handle_unary_request_sync_fast(
         &self,
         engine: &mut E,
         context: kvrpcpb::Context,
         req: &crate::server::local::FastCopRequest<'_>,
+        reads: Option<&crate::server::local::LocalReadStats>,
     ) -> Option<crate::server::local::FastCopResponse> {
         ::tracker::clear_tls_tracker_token();
         tikv_util::defer!(::tracker::clear_tls_tracker_token());
@@ -1248,6 +1249,18 @@ impl<E: Engine> Endpoint<E> {
             || !r.get_batch_responses().is_empty()
         {
             return None;
+        }
+        if let Some(reads) = reads {
+            let start = txn_types::Key::from_raw(&req_ctx.lower_bound);
+            let end = txn_types::Key::from_raw(&req_ctx.upper_bound);
+            reads.record(
+                &req_ctx.context,
+                kvproto::pdpb::QueryKind::Coprocessor,
+                (start.as_encoded(), end.as_encoded()),
+                is_desc_scan,
+                &storage_stats,
+                latest_buckets.as_ref(),
+            );
         }
         let resp_range = if r.has_range() {
             let mut kr = r.take_range();

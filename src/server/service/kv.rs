@@ -1766,11 +1766,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> crate::server::local::LocalKvServic
         }
         let pb_ctx = build_fast_pb_context(&req.ctx)?;
         let begin = Instant::now();
-        let mut resp = self.copr.try_handle_unary_request_sync_fast(
-            self.storage.get_engine_mut(),
-            pb_ctx,
-            &req,
-        )?;
+        let (engine, reads) = self.storage.local_read_context();
+        let mut resp = self
+            .copr
+            .try_handle_unary_request_sync_fast(engine, pb_ctx, &req, reads)?;
         consume_fast_penalty(&self.resource_manager, &req.ctx);
         let elapsed = begin.saturating_elapsed();
         resp.total_rpc_wall_time_ns = elapsed.as_nanos() as u64;

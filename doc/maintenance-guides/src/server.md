@@ -120,6 +120,11 @@ The TiKV status port exposes both the local and gRPC histograms. In TiKV-Details
 open **Local KV (FFI)** directly below **gRPC** to compare request rates and
 service latency, then inspect the read and write stages for the selected stores.
 
+In Classic, synchronous Get, BatchGet and unary DAG calls also record Region
+load after the last fallback check. The shared collector in `local.rs` uses
+caller-thread shards. The server's background worker drains them to the PD
+reporter once per second, including samples from callers that have exited.
+
 ### Server runtime
 
 - `server.rs` builds and owns the gRPC server runtime and related pools.

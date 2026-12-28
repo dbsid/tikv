@@ -749,7 +749,7 @@ where
             self.core.config.storage.txn_status_cache_capacity,
         ));
 
-        let storage = Storage::<_, _, F>::from_engine(
+        let mut storage = Storage::<_, _, F>::from_engine(
             engines.engine.clone(),
             &self.core.config.storage,
             storage_read_pool_handle,
@@ -769,6 +769,9 @@ where
             txn_status_cache.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
+        if tikv::server::local::is_embedded() {
+            storage.start_local_read_stats(&self.core.background_worker, pd_sender.clone());
+        }
         cfg_controller.register(
             tikv::config::Module::Storage,
             Box::new(StorageConfigManger::new(
