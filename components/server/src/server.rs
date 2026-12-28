@@ -174,7 +174,9 @@ fn run_impl<CER, F>(
     CER: ConfiguredRaftEngine,
     F: KvFormat,
 {
-    let mut tikv = TikvServer::<CER, F>::init(config, service_event_tx.clone());
+    let Some(mut tikv) = TikvServer::<CER, F>::init(config, service_event_tx.clone()) else {
+        return;
+    };
     // Must be called after `TikvServer::init`.
     let memory_limit = tikv.core.config.memory_usage_limit.unwrap().0;
     let high_water = (tikv.core.config.memory_usage_high_water * memory_limit as f64) as u64;
@@ -343,7 +345,7 @@ where
     ER: RaftEngine,
     F: KvFormat,
 {
-    fn init(mut config: TikvConfig, tx: TikvMpsc::Sender<ServiceEvent>) -> TikvServer<ER, F> {
+    fn init(mut config: TikvConfig, tx: TikvMpsc::Sender<ServiceEvent>) -> Option<Self> {
         let root_props = GroupProperties::default();
         tikv_util::thread_group::set_properties(Some(root_props.clone()));
         if tikv::server::local::is_embedded() {
@@ -417,6 +419,8 @@ where
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        let latest_ts = TikvServerCore::initial_tso(&pd_client, &config.pd)?;
+
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new(BACKGROUND_WORKER_THREAD)
             .thread_count(thread_count)
@@ -448,7 +452,6 @@ where
         ));
 
         // Initialize concurrency manager
-        let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
         let concurrency_manager = ConcurrencyManager::new_with_config(
             latest_ts,
             (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
@@ -498,7 +501,7 @@ where
             .thread_count(1)
             .create();
 
-        TikvServer {
+        Some(TikvServer {
             core: TikvServerCore {
                 config,
                 store_path,
@@ -538,7 +541,7 @@ where
             snap_br_rejector: None,
             force_partition_range_mgr: ForcePartitionRangeManager::default(),
             fast_raft_gate: None,
-        }
+        })
     }
 
     fn init_engines(&mut self, engines: Engines<RocksEngine, ER>) {

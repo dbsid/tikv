@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -322,6 +323,27 @@ impl fmt::Debug for RpcClient {
             .field("leader", &self.get_leader())
             .finish()
     }
+}
+
+fn with_tso_timeout(
+    request: impl Future<Output = Result<TimeStamp>>,
+) -> impl Future<Output = Result<TimeStamp>> {
+    // Remove Box::pin and Compat when GLOBAL_TIMER_HANDLE supports futures 0.3
+    GLOBAL_TIMER_HANDLE
+        .timeout(
+            Compat::new(Box::pin(request)),
+            std::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT),
+        )
+        .compat()
+        .map_err(|e| {
+            if e.is_elapsed() {
+                Error::tso_timeout()
+            } else {
+                // Keep timer failures distinct from an elapsed deadline.
+                e.into_inner()
+                    .unwrap_or_else(|| box_err!("get timestamp timeout"))
+            }
+        })
 }
 
 const LEADER_CHANGE_RETRY: usize = 10;
@@ -914,22 +936,9 @@ impl PdClient for RpcClient {
     fn batch_get_tso(&self, count: u32) -> PdFuture<TimeStamp> {
         let timer = Instant::now();
         let executor = move |client: &Client, _| {
-            // Remove Box::pin and Compat when GLOBAL_TIMER_HANDLE supports futures 0.3
-            let ts_fut = Compat::new(Box::pin(client.inner.rl().tso.get_timestamp(count)));
-            let with_timeout = GLOBAL_TIMER_HANDLE
-                .timeout(
-                    ts_fut,
-                    std::time::Instant::now() + Duration::from_secs(REQUEST_TIMEOUT),
-                )
-                .compat();
+            let with_timeout = with_tso_timeout(client.inner.rl().tso.get_timestamp(count));
             Box::pin(async move {
-                let ts = with_timeout.await.map_err(|e| {
-                    if let Some(inner) = e.into_inner() {
-                        inner
-                    } else {
-                        box_err!("get timestamp timeout")
-                    }
-                })?;
+                let ts = with_timeout.await?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .tso
                     .observe(timer.saturating_elapsed_secs());
@@ -1251,4 +1260,31 @@ impl MetaStorageClient for RpcClient {
     type WatchStream = TryFlattenStream<
         PdFuture<ErrInto<grpcio::ClientSStreamReceiver<WatchResponse>, crate::Error>>,
     >;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tso_request_timeout_preserves_rpc_policy() {
+        let start = std::time::Instant::now();
+        let err = block_on(with_tso_timeout(future::pending())).unwrap_err();
+        assert!(start.elapsed() >= Duration::from_secs(REQUEST_TIMEOUT));
+        assert!(err.is_tso_timeout());
+        assert!(!err.retryable());
+        assert!(err.to_string().ends_with(": get timestamp timeout\""));
+        assert!(format!("{err:?}").ends_with(": get timestamp timeout\")"));
+    }
+
+    #[test]
+    fn test_tso_request_disconnect_preserves_rpc_policy() {
+        let err = block_on(with_tso_timeout(future::ready(Err(
+            Error::TsoStreamDisconnected,
+        ))))
+        .unwrap_err();
+        assert!(matches!(err, Error::TsoStreamDisconnected));
+        assert!(!err.is_tso_timeout());
+        assert!(err.retryable());
+    }
 }
