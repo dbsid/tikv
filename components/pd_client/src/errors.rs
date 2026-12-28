@@ -1,6 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{error, result};
+use std::{error, fmt, result};
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::channel::mpsc::SendError;
@@ -39,7 +39,29 @@ pub enum Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+// Preserve the existing Other error code and log format for ordinary RPCs
+// while letting embedded startup distinguish a timeout from a terminal error.
+#[derive(Error)]
+#[error(transparent)]
+struct TsoTimeout(Box<dyn error::Error + Sync + Send>);
+
+impl fmt::Debug for TsoTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 impl Error {
+    pub fn tso_timeout() -> Self {
+        Self::Other(Box::new(TsoTimeout(tikv_util::box_err!(
+            "get timestamp timeout"
+        ))))
+    }
+
+    pub fn is_tso_timeout(&self) -> bool {
+        matches!(self, Self::Other(inner) if inner.is::<TsoTimeout>())
+    }
+
     pub fn retryable(&self) -> bool {
         match self {
             Error::Grpc(_)

@@ -147,7 +147,9 @@ fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     service_event_tx: TikvMpsc::Sender<ServiceEvent>,
     service_event_rx: TikvMpsc::Receiver<ServiceEvent>,
 ) {
-    let mut tikv = TikvServer::<CER>::init::<F>(config, service_event_tx.clone());
+    let Some(mut tikv) = TikvServer::<CER>::init::<F>(config, service_event_tx.clone()) else {
+        return;
+    };
 
     // Must be called after `TikvServer::init`.
     let memory_limit = tikv.core.config.memory_usage_limit.unwrap().0;
@@ -298,7 +300,7 @@ where
     fn init<F: KvFormat>(
         mut config: TikvConfig,
         tx: TikvMpsc::Sender<ServiceEvent>,
-    ) -> TikvServer<ER> {
+    ) -> Option<Self> {
         let root_props = GroupProperties::default();
         tikv_util::thread_group::set_properties(Some(root_props.clone()));
         if tikv::server::local::is_embedded() {
@@ -343,13 +345,14 @@ where
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        let latest_ts = TikvServerCore::initial_tso(&pd_client, &config.pd)?;
+
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new(BACKGROUND_WORKER_THREAD)
             .thread_count(thread_count)
             .create();
 
         // Initialize concurrency manager
-        let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
         let concurrency_manager = ConcurrencyManager::new_with_config(
             latest_ts,
             (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
@@ -410,7 +413,7 @@ where
             info!("Causal timestamp provider startup.");
         }
 
-        TikvServer {
+        Some(TikvServer {
             core: TikvServerCore {
                 config,
                 store_path,
@@ -450,7 +453,7 @@ where
             resolved_ts_scheduler: None,
             grpc_service_mgr: GrpcServiceManager::new(tx),
             fast_raft_gate: None,
-        }
+        })
     }
 
     fn init_gc_worker(&mut self) -> GcWorker<RaftKv2<RocksEngine, ER>> {

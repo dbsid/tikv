@@ -41,6 +41,7 @@ use tikv::{
     server::{
         DEFAULT_CLUSTER_ID, gc_worker::compaction_filter::GC_CONTEXT, status_server::StatusServer,
     },
+    storage::mvcc::TimeStamp,
 };
 use tikv_util::{
     config::{RaftDataStateMachine, ensure_dir_exist},
@@ -89,7 +90,70 @@ pub struct TikvServerCore {
     pub background_worker: Worker,
 }
 
+// The PD client bounds retries for one RPC. Startup has to survive a
+// leader election that lasts longer than that budget, without enabling
+// reads or writes with a fabricated initial timestamp.
+fn wait_for_initial_tso(
+    retry: Option<&pd_client::Config>,
+    mut fetch: impl FnMut() -> pd_client::Result<TimeStamp>,
+    stopped: impl Fn() -> bool,
+) -> pd_client::Result<Option<TimeStamp>> {
+    let mut retries = 0usize;
+    while !stopped() {
+        let result = fetch();
+        if stopped() {
+            break;
+        }
+        let err = match result {
+            Ok(ts) if ts.is_zero() || ts.is_max() => {
+                return Err(pd_client::Error::Other(
+                    "invalid initial timestamp from PD".into(),
+                ));
+            }
+            Ok(ts) => return Ok(Some(ts)),
+            Err(err) => err,
+        };
+        let Some(cfg) = retry else {
+            return Err(err);
+        };
+        if !(err.retryable() || err.is_tso_timeout())
+            || (cfg.retry_max_count >= 0 && retries >= cfg.retry_max_count as usize)
+        {
+            return Err(err);
+        }
+        if retries.is_multiple_of(cfg.retry_log_every) {
+            warn!("waiting for initial timestamp from PD"; "err" => ?err, "retries" => retries);
+        }
+        retries += 1;
+        let mut delay = cfg.retry_interval.0;
+        while !delay.is_zero() && !stopped() {
+            let step = delay.min(Duration::from_millis(100));
+            std::thread::sleep(step);
+            delay -= step;
+        }
+    }
+    Ok(None)
+}
+
 impl TikvServerCore {
+    pub(crate) fn initial_tso(client: &RpcClient, cfg: &pd_client::Config) -> Option<TimeStamp> {
+        // Keep the standalone server's existing single-RPC retry budget.
+        let embedded = tikv::server::local::is_embedded();
+        match wait_for_initial_tso(
+            embedded.then_some(cfg),
+            || futures::executor::block_on(client.get_tso()),
+            tikv::server::local::is_stop_requested,
+        ) {
+            Ok(ts) => ts,
+            Err(err) if embedded => {
+                // Returning lets the embed exit guard notify the host.
+                error!("failed to obtain initial timestamp from PD"; "err" => ?err);
+                None
+            }
+            Err(err) => fatal!("failed to get timestamp from PD: {:?}", err),
+        }
+    }
+
     /// Initialize and check the config
     ///
     /// Warnings are logged and fatal errors exist.
@@ -1126,6 +1190,90 @@ impl DiskUsageChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_initial_tso_recovers_after_disconnect() {
+        let mut cfg = pd_client::Config::default();
+        cfg.retry_interval.0 = Duration::ZERO;
+        cfg.retry_max_count = -1;
+        let mut results = [
+            Err(pd_client::Error::TsoStreamDisconnected),
+            Err(pd_client::Error::TsoStreamDisconnected),
+            Ok(TimeStamp::new(42)),
+        ]
+        .into_iter();
+        let ts = wait_for_initial_tso(Some(&cfg), || results.next().unwrap(), || false).unwrap();
+        assert_eq!(ts, Some(TimeStamp::new(42)));
+    }
+
+    #[test]
+    fn test_initial_tso_recovers_after_timeout_only_in_embedded_mode() {
+        let mut cfg = pd_client::Config::default();
+        cfg.retry_interval.0 = Duration::ZERO;
+        cfg.retry_max_count = 1;
+        let mut results =
+            [Err(pd_client::Error::tso_timeout()), Ok(TimeStamp::new(43))].into_iter();
+        let ts = wait_for_initial_tso(Some(&cfg), || results.next().unwrap(), || false).unwrap();
+        assert_eq!(ts, Some(TimeStamp::new(43)));
+
+        let mut once = [Err(pd_client::Error::tso_timeout())].into_iter();
+        assert!(
+            wait_for_initial_tso(None, || once.next().unwrap(), || false)
+                .unwrap_err()
+                .is_tso_timeout()
+        );
+        let mut other = [Err(pd_client::Error::Other("get timestamp timeout".into()))].into_iter();
+        assert!(wait_for_initial_tso(Some(&cfg), || other.next().unwrap(), || false).is_err());
+    }
+
+    #[test]
+    fn test_initial_tso_stops_on_shutdown_or_terminal_error() {
+        let mut cfg = pd_client::Config::default();
+        cfg.retry_interval.0 = Duration::ZERO;
+        cfg.retry_max_count = 1;
+        let mut once = [Err(pd_client::Error::TsoStreamDisconnected)].into_iter();
+        assert!(matches!(
+            wait_for_initial_tso(None, || once.next().unwrap(), || false),
+            Err(pd_client::Error::TsoStreamDisconnected)
+        ));
+
+        let mut calls = 0;
+        let result = wait_for_initial_tso(
+            Some(&cfg),
+            || {
+                calls += 1;
+                Err(pd_client::Error::TsoStreamDisconnected)
+            },
+            || false,
+        );
+        assert!(matches!(
+            result,
+            Err(pd_client::Error::TsoStreamDisconnected)
+        ));
+        assert_eq!(calls, 2);
+        let result =
+            wait_for_initial_tso(Some(&cfg), || Err(pd_client::Error::Incompatible), || false);
+        assert!(matches!(result, Err(pd_client::Error::Incompatible)));
+        for ts in [TimeStamp::zero(), TimeStamp::max()] {
+            assert!(wait_for_initial_tso(Some(&cfg), || Ok(ts), || false).is_err());
+        }
+
+        let stopping = std::cell::Cell::new(false);
+        let ts = wait_for_initial_tso(
+            Some(&cfg),
+            || {
+                stopping.set(true);
+                Ok(TimeStamp::new(42))
+            },
+            || stopping.get(),
+        )
+        .unwrap();
+        assert_eq!(ts, None);
+        assert_eq!(
+            wait_for_initial_tso(Some(&cfg), || unreachable!(), || true).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn test_disk_usage_checker() {
