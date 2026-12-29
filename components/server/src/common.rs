@@ -149,7 +149,8 @@ impl TikvServerCore {
         // tidb-one mode): an uncaught panic on a TiKV worker thread (e.g.
         // unified-read-pool, raftstore, apply) must log a backtrace and exit
         // instead of silently killing the worker thread and leaving the node
-        // alive as a zombie store.
+        // alive as a zombie store. Panics that the SQL layer catches are left
+        // to it, see `tikv_util::host_thread`.
         tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
 
         info!(

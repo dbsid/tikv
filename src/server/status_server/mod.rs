@@ -1478,7 +1478,8 @@ mod tests {
     use crate::{
         config::{ConfigController, TikvConfig},
         server::status_server::{
-            CachedRegion, LogLevelRequest, StatusServer, profile::TEST_PROFILE_MUTEX,
+            CachedRegion, EMBEDDED_CPU_PROFILE_DISABLED_MSG, LogLevelRequest, StatusServer,
+            profile::TEST_PROFILE_MUTEX,
         },
         storage::config::EngineType,
     };

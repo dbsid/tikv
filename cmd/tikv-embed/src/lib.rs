@@ -23,6 +23,7 @@ pub use kvproto;
 pub use protobuf;
 pub use tikv::server::local as local_service;
 pub use tikv_alloc;
+pub use tikv_util::host_thread::set_host_panic_check;
 
 const STATE_IDLE: u8 = 0;
 const STATE_RUNNING: u8 = 1;
