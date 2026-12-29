@@ -24,16 +24,17 @@ use std::{
 
 use crossbeam::queue::ArrayQueue;
 
-use futures::future::BoxFuture;
+use futures::{FutureExt, future::BoxFuture};
 use kvproto::{
     kvrpcpb::HealthFeedback,
     tikvpb::{BatchCommandsRequestRequest, BatchCommandsResponseResponse},
 };
+use tikv_util::host_thread::{EngineFuture, EngineGuard};
 
 use super::Error;
 
 /// Flat request context for zero-protobuf synchronous local calls.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct FastContext<'a> {
     pub region_id: u64,
     pub epoch_conf_ver: u64,
@@ -588,7 +589,7 @@ pub fn store_id() -> u64 {
 pub fn call(
     req: BatchCommandsRequestRequest,
 ) -> Option<BoxFuture<'static, Result<BatchCommandsResponseResponse, Error>>> {
-    with_service(|s| s.call(req))
+    with_service(|s| s.call(req)).map(|fut| EngineFuture::new(fut).boxed())
 }
 
 /// Tries to execute a point `Get` synchronously without protobuf encoding.
@@ -631,8 +632,13 @@ pub fn try_prewrite_submit_fast(
     req: FastPrewriteRequest<'_>,
     on_done: Box<dyn FnOnce(Option<FastPrewriteResponse>) + Send>,
 ) -> FastPrewriteSubmit {
-    with_service_mut(|s| s.try_prewrite_submit_fast(req, on_done))
-        .unwrap_or(FastPrewriteSubmit::Fallback)
+    match with_service_mut(|s| s.try_prewrite_submit_fast(req, on_done)) {
+        Some(FastPrewriteSubmit::Pending(fut)) => {
+            FastPrewriteSubmit::Pending(EngineFuture::new(fut).boxed())
+        }
+        Some(submit) => submit,
+        None => FastPrewriteSubmit::Fallback,
+    }
 }
 
 /// Returns the local store's health feedback and the interval to ask again,
@@ -677,6 +683,8 @@ fn with_service_mut<T>(f: impl FnOnce(&mut dyn LocalKvService) -> T) -> Option<T
     if !is_ready() {
         return None;
     }
+    // The caller is a thread of the host process running TiKV code.
+    let _engine = EngineGuard::enter();
     let reg = get_registered()?;
     if reg.stopped.load(Ordering::Acquire) {
         return None;
@@ -745,8 +753,6 @@ pub fn unregister() {
 mod tests {
     use std::sync::{Barrier, atomic::AtomicUsize};
 
-    use futures::FutureExt;
-
     use super::*;
 
     struct Echo {
@@ -789,6 +795,85 @@ mod tests {
         fn clone_box(&self) -> Box<dyn LocalKvService> {
             Box::new(self.clone())
         }
+    }
+
+    /// What a caller runs or polls here is TiKV code: a panic in it is not
+    /// the host's to recover from.
+    fn assert_engine_code() {
+        assert!(!tikv_util::host_thread::panic_is_recoverable());
+    }
+
+    struct AssertEngineCode;
+
+    impl LocalKvService for AssertEngineCode {
+        fn call(
+            &self,
+            _req: BatchCommandsRequestRequest,
+        ) -> BoxFuture<'static, Result<BatchCommandsResponseResponse, Error>> {
+            assert_engine_code();
+            async {
+                assert_engine_code();
+                Ok(BatchCommandsResponseResponse::default())
+            }
+            .boxed()
+        }
+
+        fn try_prewrite_submit_fast(
+            &mut self,
+            _req: FastPrewriteRequest<'_>,
+            on_done: Box<dyn FnOnce(Option<FastPrewriteResponse>) + Send>,
+        ) -> FastPrewriteSubmit {
+            assert_engine_code();
+            FastPrewriteSubmit::Pending(
+                async {
+                    assert_engine_code();
+                    on_done(None);
+                }
+                .boxed(),
+            )
+        }
+
+        fn health_feedback(&self) -> Option<(HealthFeedback, Duration)> {
+            assert_engine_code();
+            None
+        }
+
+        fn clone_box(&self) -> Box<dyn LocalKvService> {
+            Box::new(AssertEngineCode)
+        }
+    }
+
+    // A part of `test_registry_lifecycle`: the registry is process-wide.
+    fn check_calls_run_as_engine_code() {
+        register(7, Box::new(AssertEngineCode));
+        set_ready(true);
+        std::thread::spawn(|| {
+            tikv_util::host_thread::mark_host_thread();
+            assert!(tikv_util::host_thread::panic_is_recoverable());
+            futures::executor::block_on(call(Default::default()).unwrap()).unwrap();
+            assert!(health_feedback().is_none());
+            let req = FastPrewriteRequest {
+                ctx: FastContext::default(),
+                mutations: &[],
+                primary: b"",
+                start_version: 1,
+                lock_ttl: 0,
+                txn_size: 0,
+                min_commit_ts: 0,
+                max_commit_ts: 0,
+                expected_prev_commit_ts: 0,
+                assertion_level: 0,
+                skip_constraint_check: false,
+            };
+            let FastPrewriteSubmit::Pending(fut) = try_prewrite_submit_fast(req, Box::new(|_| {}))
+            else {
+                panic!("the service accepts every request");
+            };
+            futures::executor::block_on(fut);
+            assert!(tikv_util::host_thread::panic_is_recoverable());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -851,6 +936,8 @@ mod tests {
         );
         release.wait();
         handle.join().unwrap();
+
+        check_calls_run_as_engine_code();
 
         // request_stop prevents set_ready(true) from re-enabling serving.
         request_stop();

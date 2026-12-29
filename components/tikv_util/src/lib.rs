@@ -4,6 +4,7 @@
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
 #![feature(iterator_try_collect)]
+#![feature(thread_spawn_hook)]
 
 #[cfg(test)]
 extern crate test;
@@ -31,7 +32,7 @@ use std::{
 
 use lazy_static::lazy_static;
 use nix::{
-    sys::wait::{WaitStatus, wait},
+    sys::wait::{WaitStatus, waitpid},
     unistd::{ForkResult, fork},
 };
 use serde::Serialize;
@@ -48,6 +49,7 @@ pub mod future;
 pub mod macros;
 pub mod callback;
 pub mod deadline;
+pub mod host_thread;
 pub mod keybuilder;
 pub mod logger;
 pub mod lru;
@@ -522,7 +524,8 @@ pub fn get_panic_context() -> String {
         .unwrap_or_default()
 }
 
-/// Exit the whole process when panic.
+/// Exit the whole process when panic, except when the panic is an embedder's
+/// to recover from (see [`host_thread`]).
 pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     use std::{panic, process};
 
@@ -542,8 +545,13 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         .unwrap();
 
     let data_dir = data_dir.to_string();
+    let host_hook = panic::take_hook();
 
     panic::set_hook(Box::new(move |info: &panic::PanicHookInfo<'_>| {
+        if host_thread::panic_is_recoverable() {
+            host_hook(info);
+            return;
+        }
         let msg = match info.payload().downcast_ref::<&'static str>() {
             Some(s) => *s,
             None => match info.payload().downcast_ref::<String>() {
@@ -638,7 +646,7 @@ pub fn check_environment_variables() {
 /// Create a child process and wait to get its exit code.
 pub fn run_and_wait_child_process(child: impl Fn()) -> Result<i32, String> {
     match unsafe { fork() } {
-        Ok(ForkResult::Parent { .. }) => match wait().unwrap() {
+        Ok(ForkResult::Parent { child }) => match waitpid(child, None).unwrap() {
             WaitStatus::Exited(_, status) => Ok(status),
             v => Err(format!("{:?}", v)),
         },
