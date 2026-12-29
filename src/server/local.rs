@@ -848,7 +848,7 @@ mod tests {
         register(7, Box::new(AssertEngineCode));
         set_ready(true);
         std::thread::spawn(|| {
-            tikv_util::host_thread::mark_host_thread();
+            tikv_util::host_thread::set_host_panic_check(|| true);
             assert!(tikv_util::host_thread::panic_is_recoverable());
             futures::executor::block_on(call(Default::default()).unwrap()).unwrap();
             assert!(health_feedback().is_none());

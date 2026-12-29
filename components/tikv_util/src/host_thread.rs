@@ -12,41 +12,40 @@
 //!
 //! A panic is left to the embedder only when both hold:
 //!
-//! - the thread is a host thread, i.e. it descends from a thread that called
-//!   [`mark_host_thread`];
-//! - it is not running TiKV code, i.e. no [`EngineGuard`] is active on it.
+//! - the embedder says that it catches a panic on this thread, through the
+//!   check it registers with [`set_host_panic_check`];
+//! - the thread is not running TiKV code, i.e. no [`EngineGuard`] is active on
+//!   it.
 //!
-//! Every other panic, including one on a thread nobody classified, exits.
+//! Every other panic exits. That includes one on a thread of the embedder that
+//! nobody watches, such as its listener: a node that has lost it must not stay
+//! up with its leases either.
 
 use std::{
     cell::Cell,
     future::Future,
     marker::PhantomData,
     pin::Pin,
+    sync::OnceLock,
     task::{Context, Poll},
 };
 
+static HOST_CATCHES_PANIC: OnceLock<fn() -> bool> = OnceLock::new();
+
 thread_local! {
-    static IS_HOST: Cell<bool> = const { Cell::new(false) };
     static ENGINE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Marks the calling thread, and every thread it or its descendants spawn
-/// from now on, as belonging to the embedder. A thread spawned while its
-/// parent runs TiKV code belongs to TiKV.
-pub fn mark_host_thread() {
-    if IS_HOST.replace(true) {
-        return;
-    }
-    std::thread::add_spawn_hook(|_| {
-        let host = panic_is_recoverable();
-        move || IS_HOST.set(host)
-    });
+/// Registers how the embedder tells whether it catches a panic on the calling
+/// thread. The panic hook calls `check` on the panicking thread. The first
+/// registration stays.
+pub fn set_host_panic_check(check: fn() -> bool) {
+    let _ = HOST_CATCHES_PANIC.set(check);
 }
 
 /// Whether a panic on the calling thread is the embedder's to recover from.
 pub fn panic_is_recoverable() -> bool {
-    IS_HOST.get() && ENGINE_DEPTH.get() == 0
+    ENGINE_DEPTH.get() == 0 && HOST_CATCHES_PANIC.get().is_some_and(|check| check())
 }
 
 /// Marks the calling thread as running TiKV code until dropped. TiKV state
@@ -120,44 +119,49 @@ mod tests {
         .unwrap()
     }
 
-    fn recovered(f: impl FnOnce()) {
+    thread_local! {
+        static CAUGHT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `f` as code whose panics the host catches.
+    fn caught(f: impl FnOnce()) {
+        set_host_panic_check(|| CAUGHT.get());
+        CAUGHT.set(true);
         catch_unwind(AssertUnwindSafe(f)).unwrap_err();
+        CAUGHT.set(false);
     }
 
     #[test]
-    fn test_host_panic_is_left_to_the_host() {
+    fn test_caught_host_panic_is_left_to_the_host() {
         let status = exit_status(|| {
-            mark_host_thread();
-            recovered(|| panic!("host"));
-            thread::spawn(|| {
-                recovered(|| panic!("host child"));
-                thread::spawn(|| panic!("host grandchild"))
-                    .join()
-                    .unwrap_err();
-            })
-            .join()
-            .unwrap();
+            caught(|| panic!("host"));
+            thread::spawn(|| caught(|| panic!("host thread")))
+                .join()
+                .unwrap();
             // The guard of finished TiKV code has no effect.
             drop(EngineGuard::enter());
-            recovered(|| panic!("host again"));
+            caught(|| panic!("host again"));
         });
         assert_eq!(status, 0);
     }
 
     #[test]
-    fn test_unmarked_thread_panic_exits() {
+    fn test_other_panic_exits() {
+        // No host.
+        let recovered = |f: fn()| drop(catch_unwind(f));
         assert_eq!(exit_status(|| recovered(|| panic!("tikv"))), 1);
-        // A TiKV thread that was running before the host was marked.
+        // A thread the host does not watch, also one that a watched one
+        // started.
         let status = exit_status(|| {
-            let tikv = thread::spawn(|| {
-                thread::park();
-                thread::spawn(|| recovered(|| panic!("tikv child")))
-                    .join()
-                    .unwrap();
+            caught(|| panic!("host"));
+            recovered(|| panic!("host daemon"));
+        });
+        assert_eq!(status, 1);
+        let status = exit_status(|| {
+            caught(|| {
+                let _ = thread::spawn(|| panic!("host daemon")).join();
+                panic!("not reached");
             });
-            mark_host_thread();
-            tikv.thread().unpark();
-            tikv.join().unwrap();
         });
         assert_eq!(status, 1);
     }
@@ -165,21 +169,10 @@ mod tests {
     #[test]
     fn test_engine_code_panic_on_host_thread_exits() {
         let status = exit_status(|| {
-            mark_host_thread();
-            recovered(|| {
+            caught(|| {
                 let _guard = EngineGuard::enter();
                 panic!("tikv code");
             });
-        });
-        assert_eq!(status, 1);
-
-        // A thread TiKV code starts from a host thread is TiKV's.
-        let status = exit_status(|| {
-            mark_host_thread();
-            let guard = EngineGuard::enter();
-            let tikv = thread::spawn(|| recovered(|| panic!("tikv thread")));
-            drop(guard);
-            tikv.join().unwrap();
         });
         assert_eq!(status, 1);
     }
@@ -187,8 +180,7 @@ mod tests {
     #[test]
     fn test_engine_future_panic_on_host_thread_exits() {
         let status = exit_status(|| {
-            mark_host_thread();
-            recovered(|| {
+            caught(|| {
                 futures::executor::block_on(EngineFuture::new(Box::pin(async {
                     panic!("tikv future");
                 })))
@@ -203,12 +195,11 @@ mod tests {
             }
         }
         let status = exit_status(|| {
-            mark_host_thread();
             let state = PanicOnDrop;
             let fut = EngineFuture::new(Box::pin(async move {
                 let _state = state;
             }));
-            recovered(|| drop(fut));
+            caught(|| drop(fut));
         });
         assert_eq!(status, 1);
     }

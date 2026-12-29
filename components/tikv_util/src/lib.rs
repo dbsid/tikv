@@ -4,7 +4,6 @@
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
 #![feature(iterator_try_collect)]
-#![feature(thread_spawn_hook)]
 
 #[cfg(test)]
 extern crate test;
