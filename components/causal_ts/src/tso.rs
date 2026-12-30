@@ -351,16 +351,32 @@ impl<C: PdClient + 'static> BatchTsoProvider<C> {
             batch_max_size,
             cache_multiplier,
         };
+        // Keep the initial request on the caller's future. Startup can cancel it
+        // and distinguish transient PD errors before any worker is running.
+        let batch_list = Arc::new(TsoBatchList::new(cache_multiplier));
+        let start = Instant::now_coarse();
+        let res = Self::renew_tso_batch_impl(
+            pd_client.clone(),
+            batch_list.clone(),
+            renew_parameter,
+            true,
+        )
+        .await;
+        TS_PROVIDER_TSO_BATCH_RENEW_DURATION_STATIC
+            .get(res.borrow().into())
+            .get(TsoBatchRenewReason::init)
+            .observe(start.saturating_elapsed_secs());
+        res?;
         let (renew_request_tx, renew_request_rx) = mpsc::channel(MAX_RENEW_BATCH_SIZE);
         let s = Self {
-            pd_client: pd_client.clone(),
-            batch_list: Arc::new(TsoBatchList::new(cache_multiplier)),
+            pd_client,
+            batch_list,
             causal_ts_worker: WorkerBuilder::new("causal-ts-batch-tso-worker").create(),
             renew_interval,
             renew_parameter,
             renew_request_tx,
         };
-        s.init(renew_request_rx).await?;
+        s.start_renewal(renew_request_rx);
         Ok(s)
     }
 
@@ -514,7 +530,7 @@ impl<C: PdClient + 'static> BatchTsoProvider<C> {
         )
     }
 
-    async fn init(&self, renew_request_rx: Receiver<RenewRequest>) -> Result<()> {
+    fn start_renewal(&self, renew_request_rx: Receiver<RenewRequest>) {
         // Spawn renew thread.
         let pd_client = self.pd_client.clone();
         let tso_batch_list = self.batch_list.clone();
@@ -522,9 +538,6 @@ impl<C: PdClient + 'static> BatchTsoProvider<C> {
         self.causal_ts_worker.remote().spawn(async move {
             Self::renew_thread(pd_client, tso_batch_list, renew_parameter, renew_request_rx).await;
         });
-
-        self.renew_tso_batch(true, TsoBatchRenewReason::init)
-            .await?;
 
         let request_tx = self.renew_request_tx.clone();
         let task = move || {
@@ -544,7 +557,6 @@ impl<C: PdClient + 'static> BatchTsoProvider<C> {
             self.causal_ts_worker
                 .spawn_interval_async_task(self.renew_interval, task);
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -946,7 +958,7 @@ pub mod tests {
 
         {
             pd_cli.trigger_tso_failure();
-            block_on(BatchTsoProvider::new_opt(
+            let err = block_on(BatchTsoProvider::new_opt(
                 pd_cli.clone(),
                 Duration::ZERO,
                 Duration::from_secs(3),
@@ -954,6 +966,7 @@ pub mod tests {
                 8192,
             ))
             .unwrap_err();
+            assert!(matches!(err, Error::Pd(ref e) if e.retryable()));
         }
 
         // Set `renew_interval` to 0 to disable background renew. Invoke `flush()` to

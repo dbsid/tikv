@@ -101,7 +101,10 @@ High-risk config contracts:
 - Both server paths obtain a valid initial PD timestamp before creating the
   concurrency manager and starting background workers. Embedded TiKV retries
   disconnected TSO streams and elapsed TSO deadlines according to the PD
-  startup retry settings. Ordinary PD RPCs keep their existing retry policy.
+  startup retry settings, including the first RawKV API V2 timestamp batch.
+  That batch runs on the caller's future before its renewal worker starts.
+  Embedded shutdown polls at 100 ms intervals during RPCs and retry delays.
+  Ordinary PD RPCs keep their existing retry policy.
   A stop request or terminal error exits initialization without setting readiness.
 - Startup ordering matters. Many subsystems assume other pieces already exist.
 - Shutdown ordering matters. Workers and services must stop after their

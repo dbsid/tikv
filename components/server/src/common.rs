@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use causal_ts::{BatchTsoProvider, CausalTsProviderImpl};
 use encryption_export::{DataKeyManager, data_key_manager_from_config};
 use engine_rocks::{
     FlowInfo, RocksEngine, RocksStatistics, flush_engine_statistics,
@@ -26,6 +27,11 @@ use engine_traits::{
 };
 use error_code::ErrorCodeExt;
 use file_system::{BytesFetcher, File, IoBudgetAdjustor, get_io_rate_limiter, set_io_rate_limiter};
+use futures::{
+    compat::Future01CompatExt,
+    executor::block_on,
+    future::{Either, select},
+};
 use grpcio::Environment;
 use hybrid_engine::HybridEngine;
 use in_memory_engine::{
@@ -93,23 +99,48 @@ pub struct TikvServerCore {
 // The PD client bounds retries for one RPC. Startup has to survive a
 // leader election that lasts longer than that budget, without enabling
 // reads or writes with a fabricated initial timestamp.
-fn wait_for_initial_tso(
+fn validate_initial_tso(ts: TimeStamp) -> pd_client::Result<TimeStamp> {
+    if ts.is_zero() || ts.is_max() {
+        return Err(pd_client::Error::Other(
+            "invalid initial timestamp from PD".into(),
+        ));
+    }
+    Ok(ts)
+}
+
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn wait_for_startup_tso<T, F: Future<Output = pd_client::Result<T>>>(
     retry: Option<&pd_client::Config>,
-    mut fetch: impl FnMut() -> pd_client::Result<TimeStamp>,
+    mut fetch: impl FnMut() -> F,
     stopped: impl Fn() -> bool,
-) -> pd_client::Result<Option<TimeStamp>> {
+) -> pd_client::Result<Option<T>> {
     let mut retries = 0usize;
     while !stopped() {
-        let result = fetch();
+        // Dropping the in-flight future cancels the wait even when the PD
+        // client is still reconnecting. Never reissue it on a polling tick.
+        let result = if retry.is_some() {
+            let shutdown = async {
+                while !stopped() {
+                    tikv_util::timer::GLOBAL_TIMER_HANDLE
+                        .delay(std::time::Instant::now() + STOP_POLL_INTERVAL)
+                        .compat()
+                        .await
+                        .map_err(|err| pd_client::Error::Other(Box::new(err)))?;
+                }
+                Ok(())
+            };
+            match block_on(select(std::pin::pin!(fetch()), std::pin::pin!(shutdown))) {
+                Either::Left((result, _)) => result,
+                Either::Right((done, _)) => return done.map(|()| None),
+            }
+        } else {
+            block_on(fetch())
+        };
         if stopped() {
             break;
         }
         let err = match result {
-            Ok(ts) if ts.is_zero() || ts.is_max() => {
-                return Err(pd_client::Error::Other(
-                    "invalid initial timestamp from PD".into(),
-                ));
-            }
             Ok(ts) => return Ok(Some(ts)),
             Err(err) => err,
         };
@@ -127,7 +158,7 @@ fn wait_for_initial_tso(
         retries += 1;
         let mut delay = cfg.retry_interval.0;
         while !delay.is_zero() && !stopped() {
-            let step = delay.min(Duration::from_millis(100));
+            let step = delay.min(STOP_POLL_INTERVAL);
             std::thread::sleep(step);
             delay -= step;
         }
@@ -137,11 +168,43 @@ fn wait_for_initial_tso(
 
 impl TikvServerCore {
     pub(crate) fn initial_tso(client: &RpcClient, cfg: &pd_client::Config) -> Option<TimeStamp> {
+        Self::startup_tso(cfg, || async {
+            validate_initial_tso(client.get_tso().await?)
+        })
+    }
+
+    pub(crate) fn initial_causal_ts_provider(
+        client: &Arc<RpcClient>,
+        config: &TikvConfig,
+    ) -> Option<Arc<CausalTsProviderImpl>> {
+        let cfg = &config.causal_ts;
+        let provider = Self::startup_tso(&config.pd, || async {
+            BatchTsoProvider::new_opt(
+                client.clone(),
+                cfg.renew_interval.0,
+                cfg.alloc_ahead_buffer.0,
+                cfg.renew_batch_min_size,
+                cfg.renew_batch_max_size,
+            )
+            .await
+            .map_err(|err| match err {
+                causal_ts::Error::Pd(err) => err,
+                other => pd_client::Error::Other(Box::new(other)),
+            })
+        })?;
+        info!("Causal timestamp provider startup.");
+        Some(Arc::new(provider.into()))
+    }
+
+    fn startup_tso<T, F: Future<Output = pd_client::Result<T>>>(
+        cfg: &pd_client::Config,
+        fetch: impl FnMut() -> F,
+    ) -> Option<T> {
         // Keep the standalone server's existing single-RPC retry budget.
         let embedded = tikv::server::local::is_embedded();
-        match wait_for_initial_tso(
+        match wait_for_startup_tso(
             embedded.then_some(cfg),
-            || futures::executor::block_on(client.get_tso()),
+            fetch,
             tikv::server::local::is_stop_requested,
         ) {
             Ok(ts) => ts,
@@ -1190,6 +1253,38 @@ impl DiskUsageChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for_initial_tso(
+        retry: Option<&pd_client::Config>,
+        mut fetch: impl FnMut() -> pd_client::Result<TimeStamp>,
+        stopped: impl Fn() -> bool,
+    ) -> pd_client::Result<Option<TimeStamp>> {
+        wait_for_startup_tso(
+            retry,
+            || std::future::ready(fetch().and_then(validate_initial_tso)),
+            stopped,
+        )
+    }
+
+    #[test]
+    fn test_initial_tso_cancels_in_flight_request() {
+        let checks = std::cell::Cell::new(0);
+        let mut attempts = 0;
+        let ts = wait_for_startup_tso::<TimeStamp, _>(
+            Some(&pd_client::Config::default()),
+            || {
+                attempts += 1;
+                std::future::pending()
+            },
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 3
+            },
+        )
+        .unwrap();
+        assert!(ts.is_none());
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn test_initial_tso_recovers_after_disconnect() {

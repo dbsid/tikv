@@ -41,7 +41,6 @@ use engine_traits::{
     TabletRegistry,
 };
 use file_system::{BytesFetcher, MetricsManager as IoMetricsManager, get_io_rate_limiter};
-use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use hybrid_engine::observer::{
@@ -420,6 +419,13 @@ where
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         let latest_ts = TikvServerCore::initial_tso(&pd_client, &config.pd)?;
+        let causal_ts_provider = if let ApiVersion::V2 = F::TAG {
+            Some(TikvServerCore::initial_causal_ts_provider(
+                &pd_client, &config,
+            )?)
+        } else {
+            None
+        };
 
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new(BACKGROUND_WORKER_THREAD)
@@ -478,22 +484,6 @@ where
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-
-        let mut causal_ts_provider = None;
-        if let ApiVersion::V2 = F::TAG {
-            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
-                config.causal_ts.renew_interval.0,
-                config.causal_ts.alloc_ahead_buffer.0,
-                config.causal_ts.renew_batch_min_size,
-                config.causal_ts.renew_batch_max_size,
-            ));
-            if let Err(e) = tso {
-                fatal!("Causal timestamp provider initialize failed: {:?}", e);
-            }
-            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
-            info!("Causal timestamp provider startup.");
-        }
 
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
