@@ -335,8 +335,53 @@ impl Recorder {
 
 // RegionInfo will maintain key_ranges with sample_num length by reservoir
 // sampling. And it will save qps num and peer.
+// Timers on host threads measure only the synchronous request, never the
+// unrelated work done by the same thread before or after entering TiKV.
+#[derive(Debug, Clone, Default)]
+struct LocalReadCpu {
+    elapsed: Duration,
+    interval: Duration,
+    scans: Vec<(KeyRange, Duration)>,
+}
+
+impl LocalReadCpu {
+    fn record_scan(&mut self, start: &[u8], end: &[u8], mut elapsed: Duration) {
+        // Weighted Misra-Gries counters bound memory for high-cardinality
+        // scans. The retained weights are conservative lower bounds. The
+        // Region's total CPU includes every request, including point reads.
+        const MAX_SCANS: usize = 8;
+        if let Some((_, cpu)) = self
+            .scans
+            .iter_mut()
+            .find(|(range, _)| range.get_start_key() == start && range.get_end_key() == end)
+        {
+            *cpu += elapsed;
+            return;
+        }
+        if self.scans.len() == MAX_SCANS {
+            let delta = self
+                .scans
+                .iter()
+                .map(|(_, cpu)| *cpu)
+                .min()
+                .unwrap()
+                .min(elapsed);
+            self.scans.retain_mut(|(_, cpu)| {
+                *cpu -= delta;
+                !cpu.is_zero()
+            });
+            elapsed -= delta;
+        }
+        if !elapsed.is_zero() {
+            let range = crate::store::util::build_key_range(start, end, false);
+            self.scans.push((range, elapsed));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RegionInfo {
+    local_cpu: Option<Box<LocalReadCpu>>,
     pub sample_num: usize,
     pub query_stats: QueryStats,
     pub cop_detail: RegionWriteCfCopDetail,
@@ -346,8 +391,55 @@ pub struct RegionInfo {
 }
 
 impl RegionInfo {
+    /// Charge one successful local request. Only a scan can be a CPU-range
+    /// fallback candidate, and its bounds are always in ascending key order.
+    pub fn record_local_cpu(&mut self, elapsed: Duration, scan: Option<(&[u8], &[u8])>) {
+        if elapsed.is_zero() {
+            return;
+        }
+        let cpu = self.local_cpu.get_or_insert_with(Default::default);
+        cpu.elapsed += elapsed;
+        if let Some((start, end)) = scan {
+            if end.is_empty() || start < end {
+                cpu.record_scan(start, end, elapsed);
+            }
+        }
+    }
+
+    /// Sum caller CPU in cores across shards and choose the hottest scan.
+    pub fn local_read_cpu(infos: &[Self]) -> (f64, Option<(KeyRange, f64)>) {
+        if infos.iter().all(|info| info.local_cpu.is_none()) {
+            return (0.0, None);
+        }
+        let mut total = 0.0;
+        let mut scans = HashMap::default();
+        for cpu in infos.iter().filter_map(|info| info.local_cpu.as_ref()) {
+            if cpu.interval.is_zero() {
+                continue;
+            }
+            let seconds = cpu.interval.as_secs_f64();
+            total += cpu.elapsed.as_secs_f64() / seconds;
+            for (range, elapsed) in &cpu.scans {
+                let key = (range.get_start_key(), range.get_end_key());
+                *scans.entry(key).or_insert(0.0) += elapsed.as_secs_f64() / seconds;
+            }
+        }
+        let hottest =
+            scans
+                .into_iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|((start, end), usage)| {
+                    (
+                        crate::store::util::build_key_range(start, end, false),
+                        usage,
+                    )
+                });
+        (total, hottest)
+    }
+
     fn new(sample_num: usize) -> RegionInfo {
         RegionInfo {
+            local_cpu: None,
             sample_num,
             query_stats: QueryStats::default(),
             cop_detail: RegionWriteCfCopDetail::default(),
@@ -406,6 +498,15 @@ pub struct ReadStats {
 }
 
 impl ReadStats {
+    /// Normalize host-thread CPU using the actual worker reporting interval.
+    pub fn set_local_cpu_interval(&mut self, interval: Duration) {
+        for info in self.region_infos.values_mut() {
+            if let Some(cpu) = &mut info.local_cpu {
+                cpu.interval = interval;
+            }
+        }
+    }
+
     pub fn with_sample_num(sample_num: usize) -> Self {
         ReadStats {
             region_infos: HashMap::default(),
@@ -767,6 +868,8 @@ impl AutoSplitController {
         &mut self,
         ctx: &'c mut AutoSplitControllerContext,
         cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
+        regions: &HashMap<u64, Vec<RegionInfo>>,
+        local_usage: &mut f64,
     ) -> &'c HashMap<u64, (f64, Option<KeyRange>)> {
         // RegionID -> (CPU usage, Hottest Key Range), calculate the CPU usage and its
         // hottest key range.
@@ -826,6 +929,27 @@ impl AutoSplitController {
                     *hottest_key_range_cpu_time = *cpu_time;
                 }
             });
+        // Local calls never enter the read pool. Add their measured CPU to
+        // both the Region numerator and the total read-CPU denominator.
+        for (peer, infos) in regions {
+            let (usage, hottest) = RegionInfo::local_read_cpu(infos);
+            if usage == 0.0 {
+                continue;
+            }
+            *local_usage += usage;
+            let (total, range) = region_cpu_map.entry(*peer).or_default();
+            *total += usage;
+            if let Some((span, scan_usage)) = hottest {
+                let async_usage = hottest_key_range_cpu_time_map
+                    .get(peer)
+                    .copied()
+                    .unwrap_or_default() as f64
+                    / collect_interval_ms.max(1) as f64;
+                if scan_usage > async_usage {
+                    *range = Some(span);
+                }
+            }
+        }
         region_cpu_map
     }
 
@@ -854,12 +978,14 @@ impl AutoSplitController {
         let mut top_cpu_usage = vec![];
         let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
-        let region_cpu_map = self.collect_cpu_stats(ctx, cpu_stats_receiver);
+        let mut local_usage = 0.0;
+        let region_cpu_map =
+            self.collect_cpu_stats(ctx, cpu_stats_receiver, &region_infos_map, &mut local_usage);
         // Prepare some diagnostic info.
         thread_stats.record();
         let (grpc_thread_usage, unified_read_pool_thread_usage) = (
             Self::collect_thread_usage(thread_stats, GRPC_SERVER_THREAD),
-            Self::collect_thread_usage(thread_stats, UNIFIED_READ_POOL_THREAD),
+            Self::collect_thread_usage(thread_stats, UNIFIED_READ_POOL_THREAD) + local_usage,
         );
         // Update first before calculating the latest average gRPC poll CPU usage.
         self.update_grpc_thread_usage(grpc_thread_usage);
@@ -2070,11 +2196,64 @@ mod tests {
     }
 
     #[test]
+    fn test_sync_local_read_stats_trigger_cpu_range_split() {
+        let span = build_key_range(b"a", b"z", false);
+        let mut reads = gen_read_stats(1, vec![span]);
+        let region = reads.region_infos.get_mut(&1).unwrap();
+        region.record_local_cpu(Duration::from_millis(200), None);
+        region.record_local_cpu(Duration::from_millis(1800), Some((b"a", b"z")));
+        reads.set_local_cpu_interval(Duration::from_secs(2));
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
+        hub.cfg.qps_threshold = Some(usize::MAX);
+        hub.cfg.byte_threshold = Some(usize::MAX);
+        hub.cfg.sample_threshold = 0;
+        let mut last = Vec::new();
+        for _ in 0..hub.cfg.detect_times {
+            let (mut ctx, rx, cpu_rx) = new_auto_split_controller_ctx(vec![reads.clone()], vec![]);
+            let (_, infos) = hub.flush(
+                &mut ctx,
+                &rx,
+                &cpu_rx,
+                &mut ThreadInfoStatistics::default(),
+                &SplitValidator::new(),
+            );
+            last = infos;
+        }
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].start_key.as_deref(), Some(b"a".as_slice()));
+        assert_eq!(last[0].end_key.as_deref(), Some(b"z".as_slice()));
+    }
+
+    #[test]
+    fn test_sync_local_read_stats_cpu_and_hottest_range() {
+        let span = build_key_range(b"a", b"z", false);
+        let mut reads = gen_read_stats(1, vec![span.clone()]);
+        let region = reads.region_infos.get_mut(&1).unwrap();
+        region.record_local_cpu(Duration::from_millis(250), None);
+        region.record_local_cpu(Duration::from_millis(300), Some((b"a", b"z")));
+        region.record_local_cpu(Duration::from_millis(200), Some((b"c", b"d")));
+        reads.set_local_cpu_interval(Duration::from_secs(2));
+        let (mut ctx, rx, cpu_rx) =
+            new_auto_split_controller_ctx(vec![reads.clone(), reads], vec![]);
+        let regions = AutoSplitController::collect_read_stats(&mut ctx, &rx);
+        let mut hub = AutoSplitController::default();
+        let mut usage = 0.0;
+        let cpus = hub.collect_cpu_stats(&mut ctx, &cpu_rx, &regions, &mut usage);
+        assert_eq!(usage, 0.75);
+        assert_eq!(cpus[&1], (0.75, Some(span)));
+    }
+
+    #[test]
     fn test_collect_cpu_stats() {
         let mut auto_split_controller = AutoSplitController::default();
 
         let (mut ctx, _, cpu_stats_receiver) = new_auto_split_controller_ctx(vec![], vec![]);
-        let region_cpu_map = auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+        let region_cpu_map = auto_split_controller.collect_cpu_stats(
+            &mut ctx,
+            &cpu_stats_receiver,
+            &HashMap::default(),
+            &mut 0.0,
+        );
         assert!(region_cpu_map.is_empty());
 
         let ab_key_range_tag = Arc::new(TagInfos {
@@ -2185,8 +2364,12 @@ mod tests {
 
             let (mut ctx, _, cpu_stats_receiver) =
                 new_auto_split_controller_ctx(vec![], vec![Arc::new(raw_records)]);
-            let region_cpu_map =
-                auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            let region_cpu_map = auto_split_controller.collect_cpu_stats(
+                &mut ctx,
+                &cpu_stats_receiver,
+                &HashMap::default(),
+                &mut 0.0,
+            );
             assert_eq!(
                 region_cpu_map.len(),
                 1,

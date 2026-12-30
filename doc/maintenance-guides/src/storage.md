@@ -326,6 +326,7 @@ Start triage with:
 - Embedded synchronous Get and BatchGet bypass the read pool. After deciding
   against fallback, they report each encoded key, its flow, and bucket data
   to the server's shared `LocalReadStats`, including keys that were absent.
+  Charge caller thread CPU once for the batch after the fallback decision.
 - Hot-path metrics exist throughout scheduler, MVCC, read pools, and flow
   control.
 

@@ -1096,6 +1096,7 @@ impl<E: Engine> Endpoint<E> {
             }
         }
 
+        let cpu = reads.and_then(|_| tikv_util::sys::cpu_time::ThreadTime::try_now().ok());
         let begin_at = Instant::now();
         let mut input = CodedInputStream::from_bytes(req.data);
         input.set_recursion_limit(self.recursion_limit);
@@ -1251,15 +1252,16 @@ impl<E: Engine> Endpoint<E> {
             return None;
         }
         if let Some(reads) = reads {
-            let start = txn_types::Key::from_raw(&req_ctx.lower_bound);
-            let end = txn_types::Key::from_raw(&req_ctx.upper_bound);
+            let (start, end) = local_read_span(&r, &req_ctx.lower_bound, &req_ctx.upper_bound);
             reads.record(
                 &req_ctx.context,
                 kvproto::pdpb::QueryKind::Coprocessor,
-                (start.as_encoded(), end.as_encoded()),
+                (&start, &end),
                 is_desc_scan,
                 &storage_stats,
                 latest_buckets.as_ref(),
+                cpu.and_then(|start| start.try_elapsed().ok())
+                    .unwrap_or_default(),
             );
         }
         let resp_range = if r.has_range() {
@@ -1695,6 +1697,23 @@ impl<E: Engine> Endpoint<E> {
             task_id,
         }
     }
+}
+
+// A paged response covers only the returned span. Empty bounds must stay
+// unbounded when converted to the encoded keys used by bucket statistics.
+fn local_read_span(response: &coppb::Response, lower: &[u8], upper: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (start, end) = if response.has_range() {
+        let page = response.get_range();
+        (page.get_start(), page.get_end())
+    } else {
+        (lower, upper)
+    };
+    let encode = |key: &[u8]| {
+        txn_types::Key::from_raw_maybe_unbounded(key)
+            .map(txn_types::Key::into_encoded)
+            .unwrap_or_default()
+    };
+    (encode(start), encode(end))
 }
 
 fn check_memory_locks_for_ranges(
@@ -2276,6 +2295,22 @@ mod tests {
             None,
         );
         (endpoint, read_pool)
+    }
+
+    #[test]
+    fn test_sync_local_read_stats_page_and_unbounded_ranges() {
+        let mut response = kvproto::coprocessor::Response::default();
+        let full = super::local_read_span(&response, b"a", b"");
+        assert_eq!(full.0, txn_types::Key::from_raw(b"a").into_encoded());
+        assert!(full.1.is_empty());
+        response.mut_range().set_end(b"m".to_vec());
+        let page = super::local_read_span(&response, b"a", b"z");
+        assert!(page.0.is_empty());
+        assert_eq!(page.1, txn_types::Key::from_raw(b"m").into_encoded());
+        response.mut_range().set_start(b"k".to_vec());
+        let (start, end) = super::local_read_span(&response, b"a", b"z");
+        assert_eq!(start, txn_types::Key::from_raw(b"k").into_encoded());
+        assert_eq!(end, txn_types::Key::from_raw(b"m").into_encoded());
     }
 
     #[test]

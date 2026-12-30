@@ -44,6 +44,7 @@ impl LinuxStyleCpuTime {
 
 pub use std::io::Result;
 
+pub use ::cpu_time::ThreadTime;
 pub use imp::cpu_time;
 
 /// A struct to monitor process cpu usage

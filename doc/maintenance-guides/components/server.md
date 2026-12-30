@@ -140,7 +140,7 @@ High-risk config contracts:
   formatting. The default is `on`; explicit `false` / `"off"` disables redaction,
   and `"marker"` preserves user data inside redaction markers. Online changes
   are applied by `SecurityConfigManager` in `components/security`.
-- Embedded Classic starts a one-second background flush of synchronous
+- Both embedded engine paths start a one-second background flush of synchronous
   Get, BatchGet, and coprocessor samples to the same PD reporter as the read
   pool. Host caller threads have no read-pool ticker.
 - startup and shutdown logs

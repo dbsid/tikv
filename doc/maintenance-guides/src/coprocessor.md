@@ -244,7 +244,9 @@ collection and finalization are in `src/coprocessor/batch.rs`.
 
 - Successful synchronous local DAG reads bypass `Tracker`. The endpoint
   records the encoded range, direction, and read flow in `LocalReadStats`
-  only after checking the response for fallback.
+  only after checking the response for fallback. Use the returned page span
+  when available and preserve empty bounds as unbounded. The CPU fallback
+  consumes ascending bounds even for a descending scan.
 - wait-time and snapshot-time metrics
 - request-type metrics and execution summaries
 - slow-log behavior driven by endpoint thresholds

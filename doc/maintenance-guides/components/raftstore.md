@@ -171,6 +171,10 @@ High-risk contracts:
   a ready source must finish through the atomic snapshot protocol.
 - Region epoch checks must remain strict. Most stale command and split/merge
   safety depends on this.
+- Embedded synchronous read CPU is measured on the caller and normalized by
+  the reporting window. Include it in both Region and aggregate read CPU.
+  Each shard keeps up to eight weighted scan ranges per Region. Their retained
+  weights are lower bounds. Point reads contribute to Region CPU only.
 - Normal load-based split keys must be validated against the current Region's
   exclusive range before requesting split IDs from PD.
 - A no-valid-split-key notification is only a scheduling hint. It must not

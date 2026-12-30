@@ -352,8 +352,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     ) {
         let stats = Arc::new(LocalReadStats::default());
         self.local_read_stats = Some(stats.clone());
+        let mut last = std::time::Instant::now();
         worker.spawn_interval_task(Duration::from_secs(1), move || {
-            stats.drain(|pending| reporter.report_read_stats(pending));
+            let now = std::time::Instant::now();
+            let interval = now.duration_since(last);
+            last = now;
+            stats.drain(|mut pending| {
+                pending.set_local_cpu_interval(interval);
+                reporter.report_read_stats(pending);
+            });
         });
     }
 
@@ -898,6 +905,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
 
         let priority_tag = get_priority_tag(ctx.get_priority());
+        let cpu = self
+            .local_read_stats
+            .as_ref()
+            .and_then(|_| tikv_util::sys::cpu_time::ThreadTime::try_now().ok());
         let stage_begin_ts = Instant::now();
         let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
         let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
@@ -957,6 +968,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     false,
                     &statistics,
                     buckets.as_ref(),
+                    cpu.and_then(|start| start.try_elapsed().ok())
+                        .unwrap_or_default(),
                 );
             }
             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
@@ -1751,6 +1764,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         }
 
         let priority_tag = get_priority_tag(ctx.get_priority());
+        let cpu = self
+            .local_read_stats
+            .as_ref()
+            .and_then(|_| tikv_util::sys::cpu_time::ThreadTime::try_now().ok());
         let stage_begin_ts = Instant::now();
         let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
         let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
@@ -1803,6 +1820,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 Ok(_) => {}
             }
         }
+        // Charge this request once, on its first successful key.
+        let mut cpu = cpu;
         let result = result.map(|values| {
             values
                 .into_iter()
@@ -1823,6 +1842,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             false,
                             key_stats,
                             buckets.as_ref(),
+                            cpu.take()
+                                .and_then(|start| start.try_elapsed().ok())
+                                .unwrap_or_default(),
                         );
                     }
                     value.map(|entry| Ok((key.into_raw().unwrap(), entry)))

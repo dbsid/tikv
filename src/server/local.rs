@@ -519,12 +519,23 @@ impl LocalReadStats {
         reverse: bool,
         stats: &Statistics,
         buckets: Option<&Arc<BucketMeta>>,
+        cpu: Duration,
     ) {
         let region_id = ctx.get_region_id();
         let range = build_key_range(start, end, reverse);
         let shard = THREAD_SHARD.try_with(|s| *s).unwrap_or(0) % self.shards.len();
         let mut reads = self.shards[shard].lock();
         reads.add_query_num(region_id, ctx.get_peer(), range, kind);
+        if !cpu.is_zero() {
+            reads
+                .region_infos
+                .get_mut(&region_id)
+                .unwrap()
+                .record_local_cpu(
+                    cpu,
+                    (kind == QueryKind::Coprocessor).then_some((start, end)),
+                );
+        }
         reads.add_flow(
             region_id,
             buckets,
